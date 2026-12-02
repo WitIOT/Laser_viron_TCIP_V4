@@ -770,6 +770,13 @@ class App(tk.Tk):
         self._datalog_path     = None
         self._datalog_cur_date = None       # ISO date ของไฟล์ที่เปิดอยู่
         self._datalog_fail_ts  = 0.0        # cooldown log error เปิดไฟล์ไม่ได้
+        # file I/O runs on a dedicated writer thread (never on the Tk main thread:
+        # a slow/blocked write to the OneDrive-synced folder must not freeze the UI)
+        self._datalog_q        = queue.Queue()
+        self._datalog_io_lock  = threading.RLock()
+        self._datalog_thread   = threading.Thread(
+            target=self._datalog_writer_loop, daemon=True, name="DataLogWriter")
+        self._datalog_thread.start()
         self.datalog_enabled_var  = tk.BooleanVar(value=self.datalog_enabled)
         self.datalog_interval_var = tk.IntVar(value=self.datalog_interval)
         self.datalog_dir_var      = tk.StringVar(value=self.datalog_dir)
@@ -1033,6 +1040,10 @@ class App(tk.Tk):
             self.stop_all_programs()
             self._stop_telemetry()
             self._datalog_stop.set()
+            try:
+                self._datalog_q.put_nowait(None)    # stop DataLogWriter
+            except Exception:
+                pass
             self._datalog_close()
             if self.laser:
                 self.laser.close()
@@ -4134,6 +4145,14 @@ class App(tk.Tk):
         return base, True
 
     def _datalog_close(self):
+        lock = self.__dict__.get("_datalog_io_lock")
+        if lock is not None:
+            with lock:
+                self._datalog_close_nolock()
+        else:
+            self._datalog_close_nolock()
+
+    def _datalog_close_nolock(self):
         fh = self._datalog_fh
         self._datalog_fh = None
         self._datalog_cur_date = None
@@ -4180,22 +4199,48 @@ class App(tk.Tk):
                 self._datalog_after_id = self.after(interval_ms, self._datalog_tick)
 
     def _datalog_write(self, d, l):
-        """เขียน 1 แถวลงไฟล์ (เรียกบน main thread เท่านั้น)"""
+        """สร้างแถวบน main thread (อ่าน Tk vars) แล้วส่งให้ writer thread เขียนไฟล์
+        — ไม่มี file I/O บน main thread"""
         if not getattr(self, "datalog_enabled", True) or self._datalog_stop.is_set():
             return
         try:
-            self._datalog_ensure_file()
-            if self._datalog_fh is not None:
-                csv.writer(self._datalog_fh).writerow(self._build_logger_row(d, l))
+            row = self._build_logger_row(d, l)
+        except Exception as e:
+            self.log(f"Data logger row error: {e}")
+            return
+        self._datalog_q.put(row)
+
+    def _datalog_write_row_io(self, row):
+        """เขียนแถวลงไฟล์ (บล็อก I/O — เรียกบน DataLogWriter thread เท่านั้น)"""
+        if not getattr(self, "datalog_enabled", True) or self._datalog_stop.is_set():
+            return
+        try:
+            with self._datalog_io_lock:
+                self._datalog_ensure_file()
+                if self._datalog_fh is None:
+                    return
+                csv.writer(self._datalog_fh).writerow(row)
                 self._datalog_fh.flush()
-                self._datalog_flash(datetime.now(TZ).strftime("%H:%M:%S"),
-                                    os.path.basename(self._datalog_path or ""))
+                fn = os.path.basename(self._datalog_path or "")
+            t = datetime.now(TZ).strftime("%H:%M:%S")
+            self.after(0, lambda t=t, fn=fn: self._datalog_flash(t, fn))
         except Exception as e:
             now_ts = time.monotonic()
             if now_ts - self._datalog_fail_ts >= 60.0:
                 self._datalog_fail_ts = now_ts
                 self.log(f"Data logger error: {e} (suppress next 60s)")
             self._datalog_close()                 # ปล่อย handle ให้ลองเปิดใหม่รอบหน้า
+
+    def _datalog_writer_loop(self):
+        """DataLogWriter thread: เขียนแถวจากคิวทีละแถว; None = หยุด"""
+        while True:
+            try:
+                row = self._datalog_q.get()
+            except Exception:
+                continue
+            if row is None:
+                break
+            self._datalog_write_row_io(row)
 
     def _start_datalog(self):
         """เริ่มลูปบันทึก (after-based) — เรียกครั้งเดียวตอนเปิดแอป"""
@@ -6364,6 +6409,10 @@ class App(tk.Tk):
             self._stop_telemetry()
             # หยุด data logger + ปล่อยล็อกไฟล์
             self._datalog_stop.set()
+            try:
+                self._datalog_q.put_nowait(None)    # stop DataLogWriter
+            except Exception:
+                pass
             self._datalog_close()
             # flush event log ที่ค้างในคิวแล้วหยุด writer thread
             try:

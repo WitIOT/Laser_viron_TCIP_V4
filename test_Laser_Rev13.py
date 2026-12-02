@@ -1689,3 +1689,29 @@ class TestWeatherStale:
         assert app._wx_vars["AirT_C"].get() == "28.1"
         assert app._wx_ts_var.get() == now.strftime("%Y-%m-%d %H:%M:%S")
         assert any("updating again" in m for m in logs)
+
+
+class TestDatalogWriterThread:
+    def test_write_enqueues_without_io_on_caller(self):
+        app = make_app()
+        app.datalog_enabled = True
+        app._datalog_stop = threading.Event()
+        app._datalog_q = queue.Queue()
+        app._build_logger_row = lambda d, l: ["row", d, l]
+        app._datalog_ensure_file = lambda: (_ for _ in ()).throw(AssertionError("I/O on caller"))
+        app._datalog_write(1.0, 2.0)                  # main-thread side: enqueue only
+        assert app._datalog_q.get_nowait() == ["row", 1.0, 2.0]
+
+    def test_writer_io_writes_row(self, tmp_path):
+        import io
+        app = make_app()
+        app.datalog_enabled = True
+        app._datalog_stop = threading.Event()
+        app._datalog_io_lock = threading.RLock()
+        buf = io.StringIO()
+        app._datalog_fh = buf
+        app._datalog_path = str(tmp_path / "datalog_x.csv")
+        app._datalog_ensure_file = lambda: None
+        app._datalog_flash = lambda t, fn: None
+        app._datalog_write_row_io(["a", 1, 2])
+        assert buf.getvalue().strip() == "a,1,2"
