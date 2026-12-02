@@ -767,7 +767,7 @@ class TestPrefireOpenRetry:
     def _run(self, app):
         from datetime import timedelta
         import Laser_Rev13 as _L
-        app._schedule_prefire_api(0, _L.datetime.now(_L.TZ) + timedelta(seconds=0.1))
+        app._schedule_prefire_api(0, _L.datetime.now(_L.TZ) + timedelta(seconds=1.0))
         wait_for(lambda: not (app._prefire_timers.get(0) and
                               app._prefire_timers[0].is_alive()), timeout=2.0)
 
@@ -1343,3 +1343,349 @@ class TestRainDecisionMode:
         app = self._app("bogus", thr=0.2)
         assert app._decide_raining(True, 0.0) is True
         assert app._decide_raining(False, 9.0) is False
+
+
+# --------------------------------------------------------------------- #
+#  Sleep/wake resilience
+# --------------------------------------------------------------------- #
+class TestLateOnRestNextPrefire:
+    """on_rest called late (PC woke at 12:43 inside the 12:30-12:55 rest):
+    next fire must come from the schedule grid (12:55), not now+rest (13:08)."""
+    def test_grid_next_fire_after_late_rest(self):
+        from datetime import datetime
+        app = make_app()
+        s = datetime(2026, 12, 2, 0, 25, tzinfo=L.TZ)
+        e = datetime(2026, 12, 2, 23, 35, tzinfo=L.TZ)
+        nf = app._next_fire_time(datetime(2026, 12, 2, 12, 43, tzinfo=L.TZ), s, e,
+                                 5 * 60000, 25 * 60000)
+        assert nf == datetime(2026, 12, 2, 12, 55, tzinfo=L.TZ)
+
+    def test_grid_next_fire_on_time_rest(self):
+        from datetime import datetime
+        app = make_app()
+        s = datetime(2026, 12, 2, 0, 25, tzinfo=L.TZ)
+        e = datetime(2026, 12, 2, 23, 35, tzinfo=L.TZ)
+        # on_rest normally runs right at fire end (12:30:00.2)
+        nf = app._next_fire_time(datetime(2026, 12, 2, 12, 30, 0, 200000, tzinfo=L.TZ), s, e,
+                                 5 * 60000, 25 * 60000)
+        assert nf == datetime(2026, 12, 2, 12, 55, tzinfo=L.TZ)
+
+
+class TestStalePrefireSkipped(TestPrefireOpenRetry):
+    def test_late_timer_does_not_open_roof(self):
+        from datetime import timedelta
+        import Laser_Rev13 as _L
+        app = self._app([True])
+        # negative pre-open => timer fires AFTER the fire time (simulates a timer
+        # that was frozen by PC sleep and runs late on wake)
+        app.roof_preopen_sec = -0.3
+        logs = []
+        app._sched_log = lambda i, m: logs.append(m)
+        app._schedule_prefire_api(0, _L.datetime.now(_L.TZ) + timedelta(seconds=0.05))
+        wait_for(lambda: not (app._prefire_timers.get(0) and
+                              app._prefire_timers[0].is_alive()), timeout=2.0)
+        assert app.opens == []                      # roof NOT opened for a past fire
+        assert any("prefire skipped" in m for m in logs)
+
+
+class _FakeSock:
+    def __init__(self, replies=None, closed=False):
+        self.replies = list(replies or [])
+        self.closed = closed
+        self.sent = []
+        self._pending = b""
+    def sendall(self, b):
+        self.sent.append(b.decode().strip())
+        if self.replies:
+            self._pending = (self.replies.pop(0) + "\n").encode()
+    def settimeout(self, t): pass
+    def recv(self, n):
+        if self.closed:
+            return b""
+        if self._pending:
+            d, self._pending = self._pending, b""
+            return d
+        raise socket.timeout()
+    def close(self): pass
+
+
+import socket  # noqa: E402  (used by _FakeSock)
+
+
+class TestLaserSessionRecovery:
+    def _client(self):
+        return L.LaserClient("127.0.0.1", 23, login_user="VR70AB07")
+
+    def test_peer_closed_raises(self):
+        c = self._client()
+        c.sock = _FakeSock(closed=True)
+        with pytest.raises(ConnectionError):
+            c._send_and_read_one("$STATUS ?", 0.1)
+
+    def test_dead_connection_reconnects_and_relogins(self):
+        c = self._client()
+        c.sock = _FakeSock(closed=True)                 # connection died during sleep
+        fresh = _FakeSock(replies=["$LOGIN OK", "$STATUS 80"])
+        def fake_connect():
+            c.sock = fresh
+            c._login_locked()
+            c.reconnect_count += 1
+        c._reconnect_locked = fake_connect
+        resp = c.send_cmd("$STATUS ?")
+        assert resp == "$STATUS 80"
+        assert fresh.sent == ["$LOGIN VR70AB07", "$STATUS ?"]
+        assert c.reconnect_count == 1
+
+    def test_login_required_reply_triggers_relogin(self):
+        c = self._client()
+        c.sock = _FakeSock(replies=["ERROR: PLEASE LOGIN", "$LOGIN OK", "$DTEMF 27.05"])
+        resp = c.send_cmd("$DTEMF ?")
+        assert resp == "$DTEMF 27.05"
+        assert c.sock.sent == ["$DTEMF ?", "$LOGIN VR70AB07", "$DTEMF ?"]
+        assert c.relogin_count == 1
+
+    def test_login_command_itself_does_not_loop(self):
+        assert L.LaserClient._needs_login("$LOGIN VR70AB07", "$LOGIN OK") is False
+        assert L.LaserClient._needs_login("$STATUS ?", "$STATUS 80") is False
+        assert L.LaserClient._needs_login("$FIRE", "Please login first") is True
+
+    def test_explicit_disconnect_is_not_auto_reconnected(self):
+        c = self._client()
+        c.sock = None                                     # user pressed Disconnect
+        with pytest.raises(RuntimeError):
+            c.send_cmd("$STATUS ?")
+
+
+class TestKeepAwake:
+    def _app(self, alive):
+        app = make_app()
+        app.after = lambda *a, **k: None                  # don't recurse the tick
+        app._keep_awake_on = False
+        app._keep_awake_stop = False
+        runner = types.SimpleNamespace(is_alive=lambda: alive)
+        app.programs = [{"runner": runner}]
+        app.calls = []
+        app._set_keep_awake = lambda on: (app.calls.append(on),
+                                          setattr(app, "_keep_awake_on", on))
+        return app
+
+    def test_on_when_program_running(self):
+        app = self._app(alive=True)
+        app._keep_awake_tick()
+        assert app.calls == [True]
+
+    def test_off_when_nothing_running(self):
+        app = self._app(alive=False)
+        app._keep_awake_on = True
+        app._keep_awake_tick()
+        assert app.calls == [False]
+
+    def test_no_change_no_call(self):
+        app = self._app(alive=True)
+        app._keep_awake_on = True
+        app._keep_awake_tick()
+        assert app.calls == []
+
+
+class TestLaserStatusInJson:
+    def _app(self, tmpdir):
+        app = make_app()
+        app.schedlog_enabled = True
+        app._schedlog_lock = threading.Lock()
+        app._schedlog_q = queue.Queue()
+        app._datalog_dir = lambda: str(tmpdir)
+        return app
+
+    def _recs(self, app):
+        out = []
+        while not app._schedlog_q.empty():
+            r = app._schedlog_q.get_nowait()
+            if r is not None:
+                out.append(r)
+        return out
+
+    def test_every_record_has_laser_field(self, tmp_path):
+        app = self._app(tmp_path)
+        app._laser_state_cached = "STANDBY"
+        app._event_log_json("sched", "fire start", program=1)
+        r = self._recs(app)[0]
+        assert r["laser"] == "STANDBY"
+
+    def test_laser_field_default_when_unset(self, tmp_path):
+        app = self._app(tmp_path)                 # bare object, no cached state
+        app._event_log_json("app", "x")
+        assert self._recs(app)[0]["laser"] == "-"
+
+    def test_state_change_logged_once(self, tmp_path):
+        app = self._app(tmp_path)
+        app._laser_state_cached = "STANDBY"
+        app._set_laser_state("STANDBY")           # no change -> no record
+        assert self._recs(app) == []
+        app._set_laser_state("FIRE ")             # trailing space from get_status
+        recs = self._recs(app)
+        assert len(recs) == 1
+        assert recs[0]["src"] == "laser"
+        assert recs[0]["msg"] == "Laser state: STANDBY -> FIRE"
+        assert recs[0]["laser"] == "FIRE"
+        assert app._laser_state_cached == "FIRE"
+
+    def _send_all(self, app, cmds):
+        for c in cmds:
+            app._send(c)
+            time.sleep(0.05)
+        time.sleep(0.3)
+        return [r["msg"] for r in self._recs(app) if r["src"] == "laser"]
+
+    def test_send_logs_everything_except_dtemf_ltemf(self, tmp_path):
+        app = self._app(tmp_path)
+        app._laser_state_cached = "STANDBY"
+        app.laser = types.SimpleNamespace(send_cmd=lambda c: f"R:{c.strip()}")
+        msgs = self._send_all(app, ["$FIRE", "$DTEMF ?", "$LTEMF ?", "$QSDELAY ?",
+                                    "$STANDBY"])
+        assert msgs == [">> $FIRE | << R:$FIRE",
+                        ">> $QSDELAY ? | << R:$QSDELAY ?",
+                        ">> $STANDBY | << R:$STANDBY"]
+
+    def test_dtemf_ltemf_still_shown_in_panel(self, tmp_path):
+        app = self._app(tmp_path)
+        app.msg_q = queue.Queue()
+        app._log_laser_io("$DTEMF ?", resp="$DTEMF 26.95")
+        assert app.msg_q.get_nowait() == ">> $DTEMF ?" + chr(10) + "<< $DTEMF 26.95"
+        assert self._recs(app) == []                  # not in JSONL
+
+    def test_query_float_path_logs_non_temp_queries(self, tmp_path):
+        app = self._app(tmp_path)
+        app.laser = types.SimpleNamespace(
+            try_send_cmd=lambda c, call_timeout=None: "$DTEMF 26.95")
+        app._query_float("$DTEMF ?")                  # telemetry poll -> skipped
+        assert self._recs(app) == []
+
+    def test_standby_sync_logged(self, tmp_path):
+        app = self._app(tmp_path)
+        app.laser = types.SimpleNamespace(send_cmd=lambda c: "OK")
+        assert app._send_standby_sync() is True
+        assert [r["msg"] for r in self._recs(app)] == [">> $STANDBY | << OK"]
+
+    def test_terminal_command_logged(self, tmp_path):
+        app = self._app(tmp_path)
+        app._term_print = lambda *a, **k: None
+        app._term_history = []
+        app._term_hist_idx = -1
+        app.laser = types.SimpleNamespace(send_cmd=lambda c: "$STATUS 40")
+        app._term_send("$STATUS ?")
+        wait_for(lambda: app._schedlog_q.qsize() >= 1, timeout=2.0)
+        assert [r["msg"] for r in self._recs(app)] == [
+            "[terminal] >> $STATUS ? | << $STATUS 40"]
+
+    def test_send_error_is_logged(self, tmp_path):
+        app = self._app(tmp_path)
+        def boom(c): raise ConnectionError("laser closed the connection")
+        app.laser = types.SimpleNamespace(send_cmd=boom)
+        app._send("$STANDBY")
+        wait_for(lambda: app._schedlog_q.qsize() >= 1, timeout=2.0)
+        msgs = [r["msg"] for r in self._recs(app)]
+        assert ">> $STANDBY | !! laser closed the connection" in msgs
+
+    def test_client_relogin_event_reported(self):
+        c = L.LaserClient("127.0.0.1", 23, login_user="VR70AB07")
+        events = []
+        c.on_event = events.append
+        c.sock = _FakeSock(replies=["ERROR: PLEASE LOGIN", "LOGIN OK", "OK"])
+        assert c.send_cmd("$FIRE") == "OK"
+        assert len(events) == 1 and "re-login" in events[0]
+
+
+# --------------------------------------------------------------------- #
+#  Weather Station: frozen data must show Stale, not Online
+# --------------------------------------------------------------------- #
+class TestWeatherStale:
+    def _app(self, stale_sec=180.0):
+        app = make_app()
+        app.weather_stale_sec = stale_sec
+        app._wx_last_recnbr = None
+        app._wx_recnbr_since = None
+        app._weather_stale = False
+        app._WX_FIELDS = L.WEATHER_FIELDS
+        app._wx_vars = {k: FakeVar("-") for k in L.WEATHER_FIELDS}
+        app._wx_status_var = FakeVar("Offline")
+        app._wx_ts_var = FakeVar("-")
+        app._wx_status_lbl = types.SimpleNamespace(config=lambda **k: None)
+        app._WX_API_ALIAS = {"RecNbr": "RecNum"}
+        return app
+
+    def _rec(self, recnbr, when):
+        return {"RecNbr": recnbr, "time_local": when.strftime("%Y-%m-%d %H:%M:%S"),
+                "fields": {"AirT_C": 28.1, "BattV": 13.3}}
+
+    def test_fresh_record_is_online(self):
+        from datetime import datetime
+        app = self._app()
+        now = datetime(2026, 12, 2, 13, 34, tzinfo=L.TZ)
+        stale, _ = app._weather_check_stale(self._rec(500, now), "live", now, 1000.0)
+        assert stale is False
+
+    def test_two_day_old_record_is_stale_immediately(self):
+        # exactly the field case: /live still returns rec 164499 from 2026-11-30 15:11:36
+        from datetime import datetime
+        app = self._app()
+        now = datetime(2026, 12, 2, 13, 34, tzinfo=L.TZ)
+        rec = {"RecNbr": 164499, "time_local": "2026-11-30 15:11:36", "fields": {}}
+        stale, reason = app._weather_check_stale(rec, "live", now, 1000.0)
+        assert stale is True and "days old" in reason
+
+    def test_recnbr_frozen_detected_even_with_clock_skew(self):
+        from datetime import datetime, timedelta
+        app = self._app(stale_sec=180)
+        now = datetime(2026, 12, 2, 13, 0, tzinfo=L.TZ)
+        rec = self._rec(700, now)
+        assert app._weather_check_stale(rec, "live", now, 1000.0)[0] is False
+        # same record keeps coming back; its timestamp looks fresh (clock ahead)
+        later = now + timedelta(seconds=200)
+        rec2 = self._rec(700, later)
+        stale, reason = app._weather_check_stale(rec2, "live", later, 1200.0)
+        assert stale is True and "unchanged" in reason
+
+    def test_new_recnbr_resets(self):
+        from datetime import datetime, timedelta
+        app = self._app(stale_sec=180)
+        now = datetime(2026, 12, 2, 13, 0, tzinfo=L.TZ)
+        app._weather_check_stale(self._rec(700, now), "live", now, 1000.0)
+        t2 = now + timedelta(seconds=170)
+        assert app._weather_check_stale(self._rec(701, t2), "live", t2, 1170.0)[0] is False
+        t3 = now + timedelta(seconds=300)
+        assert app._weather_check_stale(self._rec(702, t3), "live", t3, 1300.0)[0] is False
+
+    def test_averaged_stream_hourly_not_stale(self):
+        from datetime import datetime, timedelta
+        app = self._app(stale_sec=180)
+        now = datetime(2026, 12, 2, 13, 50, tzinfo=L.TZ)
+        rec = self._rec(465, now - timedelta(minutes=50))   # last hourly record
+        assert app._weather_check_stale(rec, "averaged", now, 1000.0)[0] is False
+
+    def test_ui_clears_values_and_shows_stale(self):
+        app = self._app()
+        logs = []
+        app.log = logs.append
+        rec = {"RecNbr": 164499, "time_local": "2026-11-30 15:11:36",
+               "fields": {"AirT_C": 28.1}}
+        app._update_weather_ui(rec, "2026-12-02 13:31:49", "live")
+        assert app._wx_status_var.get().startswith("Stale")
+        assert app._wx_vars["AirT_C"].get() == "-"            # frozen value NOT shown
+        assert app._wx_ts_var.get().startswith("2026-11-30 15:11:36")
+        assert len(logs) == 1 and "STALE" in logs[0]
+        app._update_weather_ui(rec, "2026-12-02 13:32:19", "live")
+        assert len(logs) == 1                                  # logged once per transition
+
+    def test_ui_fresh_shows_data_time_and_recovers(self):
+        from datetime import datetime
+        app = self._app()
+        logs = []
+        app.log = logs.append
+        app._weather_stale = True
+        now = datetime.now(L.TZ)
+        rec = self._rec(900, now)
+        app._update_weather_ui(rec, "fetch-time", "live")
+        assert app._wx_status_var.get() == "Online (live)"
+        assert app._wx_vars["AirT_C"].get() == "28.1"
+        assert app._wx_ts_var.get() == now.strftime("%Y-%m-%d %H:%M:%S")
+        assert any("updating again" in m for m in logs)

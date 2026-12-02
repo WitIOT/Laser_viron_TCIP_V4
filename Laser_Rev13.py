@@ -211,6 +211,9 @@ class LaserClient:
             while True:
                 b = s.recv(1024)
                 if not b:
+                    if not chunks:
+                        # recv คืน b"" ทั้งที่ยังไม่ได้ข้อมูล = ฝั่งเลเซอร์ปิด connection แล้ว
+                        raise ConnectionError("laser closed the connection")
                     break
                 chunks.append(b)
                 if b.endswith(b"\n"):
@@ -260,6 +263,62 @@ class LaserClient:
         # fallback: คืนบรรทัดสุดท้ายที่มีข้อมูล
         return lines[-1] if lines else ""
 
+    @staticmethod
+    def _needs_login(cmd: str, resp: str) -> bool:
+        """เลเซอร์ตอบว่าต้อง login (session หมดอายุ) ทั้งที่คำสั่งไม่ใช่ $LOGIN"""
+        if not resp:
+            return False
+        if cmd.strip().upper().startswith("$LOGIN"):
+            return False
+        return "LOGIN" in resp.upper()
+
+    def _reconnect_locked(self) -> None:
+        """เปิด socket ใหม่ + $LOGIN (ต้องถือ self.lock อยู่แล้ว)"""
+        try:
+            if self.sock:
+                self.sock.close()
+        except Exception:
+            pass
+        self.sock = None
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect((self.host, self.port))
+        self.sock = s
+        self._login_locked()
+        self.reconnect_count += 1
+        self._emit(f"connection lost -> reconnected to {self.host}:{self.port} + re-login "
+                   f"(#{self.reconnect_count})")
+
+    def _emit(self, msg: str) -> None:
+        cb = self.on_event
+        if callable(cb):
+            try:
+                cb(msg)
+            except Exception:
+                pass
+
+    def _login_locked(self) -> None:
+        user = (self.login_user or "").strip()
+        if user and self.sock:
+            self._send_and_read_one(f"$LOGIN {user}", timeout_s=float(self.timeout))
+
+    def _exchange_locked(self, cmd: str, timeout_s: float) -> str:
+        """ส่งคำสั่ง (ต้องถือ self.lock) พร้อมกู้คืน session อัตโนมัติ:
+          - connection หลุด (เช่น หลังเครื่อง sleep) → reconnect + $LOGIN แล้วส่งซ้ำ 1 ครั้ง
+          - เลเซอร์ตอบว่าต้อง login (session หมดอายุ) → $LOGIN แล้วส่งซ้ำ 1 ครั้ง
+        """
+        try:
+            resp = self._send_and_read_one(cmd, timeout_s=timeout_s)
+        except OSError:
+            self._reconnect_locked()
+            resp = self._send_and_read_one(cmd, timeout_s=timeout_s)
+        if self._needs_login(cmd, resp):
+            self._emit(f"laser asked to login ({resp!r}) on {cmd.strip()} -> re-login")
+            self._login_locked()
+            self.relogin_count += 1
+            resp = self._send_and_read_one(cmd, timeout_s=timeout_s)
+        return resp
+
     def try_send_cmd(self, cmd: str, call_timeout: float | None = None) -> str | None:
         if not self.sock:
             raise RuntimeError("Not connected")
@@ -271,6 +330,9 @@ class LaserClient:
 
         try:
             timeout_s = float(call_timeout) if call_timeout is not None else float(self.timeout)
+            # lightweight poll (often called on the Tk main thread): NO reconnect here —
+            # a reconnect can block for seconds. Session recovery happens in send_cmd
+            # (worker threads: scheduler $FIRE/$STANDBY, manual commands).
             resp = self._send_and_read_one(cmd, timeout_s=timeout_s)
             return resp.strip() if resp else ""
         finally:
@@ -306,12 +368,16 @@ class LaserClient:
         return f"{mode} "
 
 
-    def __init__(self, host: str, port: int, timeout: float = 3.0):
+    def __init__(self, host: str, port: int, timeout: float = 3.0, login_user: str = ""):
         self.host = host
         self.port = port
         self.timeout = timeout
         self.sock: socket.socket | None = None
         self.lock = threading.Lock()
+        self.login_user = login_user      # ใช้ re-login อัตโนมัติเมื่อ session หลุด
+        self.reconnect_count = 0
+        self.relogin_count = 0
+        self.on_event = None              # callback(msg) แจ้งเหตุการณ์ reconnect/re-login
 
     def connect(self):
         self.close()
@@ -331,7 +397,7 @@ class LaserClient:
         with self.lock:
             if not self.sock:
                 raise RuntimeError("Not connected")
-            resp = self._send_and_read_one(cmd, timeout_s=float(self.timeout))
+            resp = self._exchange_locked(cmd, timeout_s=float(self.timeout))
             # กู้คืน timeout เดิม
             try:
                 if self.sock:
@@ -584,6 +650,13 @@ class App(tk.Tk):
         self._rain_last_wet_ts: float | None = None  # monotonic time rain was last seen
         self._auto_restart_after_id = None
         self._auto_restart_stop = False              # stop flag for the watcher (set on close)
+        # cached laser state (plain str, safe to read from any thread) — written to every
+        # JSONL record and logged on change
+        self._laser_state_cached = "Disconnected"
+        # keep-awake while a program runs (prevents missed fires from PC idle-sleep)
+        self._keep_awake_on = False
+        self._keep_awake_stop = False
+        self._keep_awake_after_id = None
         self._in_auto_restart = False                # prevents start_program from dropping idx from pending during auto-restart
         # _rain_monitor_stop ถูกลบออก (ไม่ได้ใช้งาน — ใช้ _rain_poll_stop แทน)
 
@@ -675,6 +748,11 @@ class App(tk.Tk):
         self._weather_poll_stop     = False
         self._weather_poll_inflight = False
         self._weather_last_ok_ts: float | None = None
+        # data-freshness tracking: the API can keep answering with the SAME frozen
+        # record (e.g. CR300 stopped logging) — that must show as Stale, not Online
+        self._wx_last_recnbr = None
+        self._wx_recnbr_since: float | None = None
+        self._weather_stale = False
         # map ชื่อ field จาก API → ชื่อใน WEATHER_FIELDS (เฉพาะที่ชื่อไม่ตรงกัน)
         self._WX_API_ALIAS = {
             "RecNbr": "RecNum",
@@ -807,6 +885,8 @@ class App(tk.Tk):
 
         # Auto-restart watcher (รันตลอด ทำงานเฉพาะเมื่อ auto_restart_enabled)
         self.after(5000, self._auto_restart_tick)
+        # Keep-awake watcher (กัน PC sleep ระหว่างมีโปรแกรมรัน)
+        self.after(6000, self._keep_awake_tick)
 
         self._poll_roof_status()
         # self._monitor_roof_during_fire()
@@ -940,6 +1020,11 @@ class App(tk.Tk):
                 self._scan_stop_flag.set()
             self._weather_poll_stop = True
             self._auto_restart_stop = True
+            self._keep_awake_stop = True
+            try:
+                self._set_keep_awake(False)          # คืนสิทธิ์ให้ Windows sleep ได้ตามปกติ
+            except Exception:
+                pass
             try:
                 if getattr(self, "_auto_restart_after_id", None) is not None:
                     self.after_cancel(self._auto_restart_after_id)
@@ -1431,8 +1516,10 @@ class App(tk.Tk):
                     self._term_print("resp", f"    {resp}")
                 else:
                     self._term_print("info", "    (no response)")
+                self._log_laser_io(cmd, resp=resp, panel=False, origin="terminal")
             except Exception as e:
                 self._term_print("err", f"    ERROR: {e}")
+                self._log_laser_io(cmd, err=e, panel=False, origin="terminal")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1799,7 +1886,7 @@ class App(tk.Tk):
 
         ttk.Label(wx_timing, text="Stale threshold (s):").grid(row=2, column=0, sticky="w", padx=6, pady=4)
         ttk.Entry(wx_timing, textvariable=self.weather_stale_var, width=8).grid(row=2, column=1, sticky="w", padx=4, pady=4)
-        ttk.Label(wx_timing, text="How long before showing Offline when no new data (recommended 180–600)",
+        ttk.Label(wx_timing, text="No new record for this long → Stale; values cleared (live 180–600; averaged min 2 h)",
                   foreground="gray").grid(row=2, column=2, sticky="w", padx=6)
 
         btns = ttk.Frame(parent)
@@ -3130,12 +3217,13 @@ class App(tk.Tk):
                 status = self.laser.get_status()  # อาจได้ None ถ้า BUSY/timeout
                 if status:                        # มีค่าใหม่ค่อยอัปเดต
                     self.laser_status_var.set(f"Laser: {status}")
-                    # self.log(f"STATUS → {status}")
+                    self._set_laser_state(status)
             except Exception as e:
                 self.laser_status_var.set("Laser: ERROR")
-                # self.log(f"STATUS error: {e}")
+                self._set_laser_state("ERROR")
         else:
             self.laser_status_var.set("Laser: -")
+            self._set_laser_state("Disconnected")
 
         # เว้น 5 วินาทีตามที่ต้องการ
         self.after(5000, self._auto_update_status)
@@ -3742,8 +3830,11 @@ class App(tk.Tk):
     def connect(self):
         host, port = self.ip_var.get().strip(), self._get_laser_port()
         try:
-            self.laser = LaserClient(host, port); self.laser.connect()
+            self.laser = LaserClient(host, port, login_user=self.user_var.get().strip())
+            self.laser.on_event = lambda m: self._laser_log(m)
+            self.laser.connect()
             self.log(f"Connected to {host}:{port}")
+            self._set_laser_state("Connected")
             self.conn_status.config(text="Connected", foreground="green")
             self._send(f"$LOGIN {self.user_var.get().strip()}")
             self.log(f"LOGIN user → {self.user_var.get().strip()}")
@@ -3767,6 +3858,7 @@ class App(tk.Tk):
             messagebox.showerror("Connect failed", str(e))
             self.log(f"Connect failed: {e}")
             self.conn_status.config(text="Disconnected", foreground="red")
+            self._set_laser_state("Disconnected")
 
     def disconnect(self):
         # Stop all running programs before disconnecting
@@ -3784,16 +3876,17 @@ class App(tk.Tk):
         if self.laser: self.laser.close()
         self.log("Disconnected")
         self.conn_status.config(text="Disconnected", foreground="red")
+        self._set_laser_state("Disconnected")
 
     def _send(self, cmd: str):
         def worker():
             try:
                 if not self.laser: raise RuntimeError("Not connected")
                 resp = self.laser.send_cmd(cmd)
-                self.msg_q.put(f">> {cmd}\n<< {resp}")
+                self._log_laser_io(cmd, resp=resp)
                 return resp
             except Exception as e:
-                self.msg_q.put(f">> {cmd}\n!! {e}")
+                self._log_laser_io(cmd, err=e)
                 return ""
         threading.Thread(target=worker, daemon=True).start()
 
@@ -4362,7 +4455,7 @@ class App(tk.Tk):
             resp = self.laser.try_send_cmd(cmd, call_timeout=0.6)
             if resp is None:
                 return None  # BUSY
-            self.msg_q.put(f">> {cmd}\n<< {resp}")
+            self._log_laser_io(cmd, resp=resp)
 
             # ✅ กันค่าหลุด: ต้องเป็นคำตอบของคำสั่งที่เราถามจริง
             if expect and (expect not in resp.upper()):
@@ -4502,16 +4595,69 @@ class App(tk.Tk):
         เรียกจาก log()/_sched_log() ได้ทุก thread — ทำแค่ enqueue (ไม่มี file I/O)
         จึงไม่บล็อก Tk event loop; การเขียนไฟล์จริงอยู่บน _schedlog_writer_loop()
         เงียบเสมอเมื่อ error (กัน recursion กับ log())"""
-        if not getattr(self, "schedlog_enabled", True):
+        # ใช้ __dict__ ตรงๆ — getattr บน tk.Tk ที่ยังไม่ init จะ recurse (เรียกได้จากทุก thread)
+        if not self.__dict__.get("schedlog_enabled", True):
             return
         try:
             rec = {"ts": datetime.now(TZ).isoformat(timespec="seconds"),
                    "src": src, "msg": str(msg)}
             if program is not None:
                 rec["program"] = program
+            # สถานะเลเซอร์ ณ ตอนบันทึก (cache string — อ่านได้ทุก thread;
+            # ใช้ __dict__ ตรงๆ เลี่ยง tk.Tk.__getattr__ ตอนยังไม่ได้ตั้งค่า)
+            rec["laser"] = self.__dict__.get("_laser_state_cached", "-")
             self._schedlog_q.put_nowait(rec)
         except Exception:
             pass
+
+    def _laser_log(self, msg: str, panel: bool = True):
+        """บันทึกเหตุการณ์ฝั่งเลเซอร์ (src="laser") ลง JSONL (+ แสดงใน Logs ถ้า panel)"""
+        if panel:
+            try:
+                stamp = datetime.now(TZ).strftime("%H:%M:%S")
+                self.msg_q.put(f"[{stamp}] LASER: {msg}")
+            except Exception:
+                pass
+        self._event_log_json("laser", msg)
+
+    # query ที่ยิงถี่ทุกวินาที — แสดงใน Logs panel ตามเดิม แต่ไม่บันทึกลง JSONL
+    _LASER_JSON_SKIP = ("DTEMF", "LTEMF")
+
+    def _skip_laser_json(self, cmd: str) -> bool:
+        c = cmd.strip()
+        return c.endswith("?") and self._cmd_name_from(c) in self._LASER_JSON_SKIP
+
+    def _log_laser_io(self, cmd: str, resp=None, err=None, panel: bool = True,
+                      origin: str = ""):
+        """คำสั่ง/คำตอบเลเซอร์: แสดงเป็น >>/<< ใน Logs panel และบันทึกลง JSONL
+        (src="laser") ทุกคำสั่ง ยกเว้น query $DTEMF ? / $LTEMF ?"""
+        c = cmd.strip()
+        if panel:
+            try:
+                if err is not None:
+                    self.msg_q.put(f">> {c}\n!! {err}")
+                else:
+                    self.msg_q.put(f">> {c}\n<< {resp}")
+            except Exception:
+                pass
+        if self._skip_laser_json(c):
+            return
+        if err is not None:
+            msg = f">> {c} | !! {err}"
+        else:
+            msg = f">> {c} | << {resp if resp else '(no reply)'}"
+        if origin:
+            msg = f"[{origin}] {msg}"
+        self._event_log_json("laser", msg)
+
+    def _set_laser_state(self, state: str):
+        """อัปเดต cache สถานะเลเซอร์ + บันทึกเมื่อสถานะเปลี่ยน"""
+        state = (state or "-").strip() or "-"
+        old = self.__dict__.get("_laser_state_cached", "-")
+        if state == old:
+            return
+        self._laser_state_cached = state
+        self._laser_log(f"Laser state: {old} -> {state}")
 
     def _schedlog_write_record(self, rec: dict):
         """เขียน record เดียวลงไฟล์ JSONL (บล็อก I/O — ต้องเรียกบน writer thread เท่านั้น)"""
@@ -5301,9 +5447,13 @@ class App(tk.Tk):
                         return   # ❗ ห้ามตั้ง prefire ต่อ
 
                     # ---------- Rest ปกติ → ตั้ง prefire รอบถัดไป ----------
+                    # ❗ ใช้เวลายิงตามตาราง (grid) ไม่ใช่ now + rest:
+                    #    ถ้า on_rest ถูกเรียกช้า (เช่น เครื่องตื่นจาก sleep / event loop ค้าง)
+                    #    now + rest จะเลยเวลายิงจริง → prefire เปิดหลังคาไม่ทัน → ยิงถูกบล็อก
                     try:
-                        next_fire_start = datetime.now(TZ) + timedelta(milliseconds=rest_ms)
-                        if next_fire_start < e_dt:  
+                        next_fire_start = self._next_fire_time(
+                            datetime.now(TZ), s_dt, e_dt, fire_ms, rest_ms)
+                        if next_fire_start is not None and next_fire_start < e_dt:
                             self._schedule_prefire_api(idx, next_fire_start)
                     except Exception as e:
                         self._sched_log(idx, f"Failed to schedule next auto-open: {e}")
@@ -5885,10 +6035,10 @@ class App(tk.Tk):
             if not self.laser:
                 return False
             resp = self.laser.send_cmd("$STANDBY")
-            self.msg_q.put(f">> $STANDBY\n<< {resp}")
+            self._log_laser_io("$STANDBY", resp=resp)
             return True
         except Exception as e:
-            self.msg_q.put(f">> $STANDBY\n!! {e}")
+            self._log_laser_io("$STANDBY", err=e)
             return False
 
     def roof_close(self, reason: str = "manual/auto"):
@@ -6078,6 +6228,14 @@ class App(tk.Tk):
         delay = max(0.0, lead)
 
         def _go():
+            # ❗ timer อาจทำงานช้ามาก (เช่น เครื่อง sleep แล้วตื่น) — ถ้าเลยเวลายิงไปแล้ว
+            #    ห้ามเปิดหลังคาให้รอบที่ผ่านไปแล้ว (รอบถัดไป on_rest จะตั้ง prefire ใหม่เอง)
+            if datetime.now(TZ) >= start_dt:
+                self._sched_log(
+                    idx,
+                    f"⛔ prefire skipped: fire time {start_dt.strftime('%H:%M:%S')} already "
+                    f"passed (late timer, e.g. after PC sleep)")
+                return
             # ตรวจสถานะซ้ำ ณ เวลาที่ timer ทำงานจริง (ไม่ใช่แค่ตอนตั้ง)
             if not self._is_program_active(idx):
                 self._sched_log(idx, "⛔ prefire cancelled: program stopped → not opening the roof")
@@ -6192,6 +6350,11 @@ class App(tk.Tk):
                 self._scan_stop_flag.set()
             self._weather_poll_stop = True
             self._auto_restart_stop = True
+            self._keep_awake_stop = True
+            try:
+                self._set_keep_awake(False)          # คืนสิทธิ์ให้ Windows sleep ได้ตามปกติ
+            except Exception:
+                pass
             try:
                 if getattr(self, "_auto_restart_after_id", None) is not None:
                     self.after_cancel(self._auto_restart_after_id)
@@ -6769,16 +6932,84 @@ class App(tk.Tk):
                 self._wx_vars[key].set(self._wx_fmt(val)); n += 1
         return n
 
-    def _update_weather_ui(self, rec: dict, ts: str, stream: str = "live"):
-        """อัปเดตการ์ด Weather Station (main thread เท่านั้น)"""
+    @staticmethod
+    def _parse_wx_time(s):
+        """'2026-11-30 15:11:36' (Asia/Bangkok) -> aware datetime, or None"""
         try:
-            self._apply_weather_record(rec)
-            self._wx_status_var.set(f"Online ({stream})")
-            try:
-                self._wx_status_lbl.config(foreground="#1a7f37")   # เขียว
-            except Exception:
-                pass
-            self._wx_ts_var.set(ts)
+            txt = str(s or "").strip().replace(" ", "T")
+            if not txt:
+                return None
+            dt = datetime.fromisoformat(txt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=TZ)
+            return dt
+        except Exception:
+            return None
+
+    def _weather_stale_threshold(self, stream: str) -> float:
+        thr = max(30.0, float(getattr(self, "weather_stale_sec", 180.0)))
+        if stream == "averaged":
+            thr = max(thr, 7200.0)      # averaged stream is hourly
+        return thr
+
+    def _weather_check_stale(self, rec: dict, stream: str, now_dt, now_mono: float):
+        """คืน (stale, reason) — ดูจากตัวข้อมูล ไม่ใช่แค่ว่า API ตอบได้
+          1) RecNbr ไม่เปลี่ยนนานเกิน threshold  (ไม่ขึ้นกับนาฬิกา CR300)
+          2) time_local ของ record เก่ากว่า max(threshold, 10 นาที)  (กันนาฬิกาคลาดเล็กน้อย)
+        """
+        thr = self._weather_stale_threshold(stream)
+        recnbr = rec.get("RecNbr", rec.get("RecNum"))
+        if recnbr != self._wx_last_recnbr or self._wx_recnbr_since is None:
+            self._wx_last_recnbr = recnbr
+            self._wx_recnbr_since = now_mono
+        unchanged = now_mono - self._wx_recnbr_since
+        if recnbr is not None and unchanged > thr:
+            return True, f"record #{recnbr} unchanged for {int(unchanged // 60)} min"
+        t = self._parse_wx_time(rec.get("time_local") or rec.get("TimeStamp"))
+        if t is not None:
+            age = (now_dt - t).total_seconds()
+            if age > max(thr, 600.0):
+                if age >= 86400:
+                    age_txt = f"{age / 86400:.1f} days"
+                elif age >= 3600:
+                    age_txt = f"{age / 3600:.1f} h"
+                else:
+                    age_txt = f"{int(age // 60)} min"
+                return True, f"latest record is {age_txt} old"
+        return False, ""
+
+    def _update_weather_ui(self, rec: dict, ts: str, stream: str = "live"):
+        """อัปเดตการ์ด Weather Station (main thread เท่านั้น)
+        API ตอบได้แต่ข้อมูลไม่อัปเดต → 'Stale' + ล้างค่า (ไม่ให้ค่าค้างดูเหมือนข้อมูลสด
+        และไม่ให้ Data Logger บันทึกค่าค้างลงคอลัมน์ WX_)"""
+        try:
+            stale, reason = self._weather_check_stale(
+                rec, stream, datetime.now(TZ), time.monotonic())
+            data_time = str(rec.get("time_local") or rec.get("TimeStamp") or "").strip()
+            if stale:
+                for k in self._WX_FIELDS:
+                    self._wx_vars[k].set("-")
+                self._wx_status_var.set("Stale (no new data)")
+                try:
+                    self._wx_status_lbl.config(foreground="#c26100")   # ส้ม
+                except Exception:
+                    pass
+                self._wx_ts_var.set(f"{data_time or '-'}  —  {reason}")
+                if not self._weather_stale:
+                    self.log(f"Weather Station: data STALE — {reason} "
+                             f"(last record {data_time or '-'}); values cleared")
+            else:
+                self._apply_weather_record(rec)
+                self._wx_status_var.set(f"Online ({stream})")
+                try:
+                    self._wx_status_lbl.config(foreground="#1a7f37")   # เขียว
+                except Exception:
+                    pass
+                # แสดงเวลาของ "ข้อมูล" (ไม่ใช่เวลาที่แอปไปดึง)
+                self._wx_ts_var.set(data_time or ts)
+                if self._weather_stale:
+                    self.log(f"Weather Station: data updating again (record {data_time})")
+            self._weather_stale = stale
         except Exception:
             pass
 
@@ -6900,6 +7131,39 @@ class App(tk.Tk):
     # ------------------------------------------------------------------ #
     #  Auto-restart after rain clears (optional feature)                   #
     # ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------ #
+    #  Keep the PC awake while a scheduled program is running             #
+    # ------------------------------------------------------------------ #
+    def _set_keep_awake(self, on: bool) -> None:
+        """กัน Windows idle-sleep (ไม่บังคับจอเปิด) — ต้องเรียกบน main thread
+        (สถานะ ES_CONTINUOUS ผูกกับ thread ที่เรียก และ main thread อยู่ตลอดอายุแอป)"""
+        try:
+            if not sys.platform.startswith("win"):
+                return
+            ES_CONTINUOUS = 0x80000000
+            ES_SYSTEM_REQUIRED = 0x00000001
+            flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0)
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+            if on != getattr(self, "_keep_awake_on", False):
+                self.log("Keep-awake ON: PC will not idle-sleep while a program runs"
+                         if on else "Keep-awake OFF: no program running")
+            self._keep_awake_on = on
+        except Exception:
+            pass
+
+    def _keep_awake_tick(self):
+        """ทุก 30 วิ: มีโปรแกรมรันอยู่ → กัน sleep, ไม่มี → ปล่อยตามปกติ"""
+        if getattr(self, "_keep_awake_stop", False):
+            return
+        try:
+            running = any(bool(v.get("runner")) and v["runner"].is_alive()
+                          for v in self.programs)
+        except Exception:
+            running = False
+        if running != getattr(self, "_keep_awake_on", False):
+            self._set_keep_awake(running)
+        self._keep_awake_after_id = self.after(30000, self._keep_awake_tick)
+
     def _auto_restart_ready(self, now_mono: float) -> bool:
         """คืน True ถ้าเงื่อนไขพร้อม start โปรแกรมที่ถูกหยุดเพราะฝนกลับมา
         (pure function — ทดสอบได้) เงื่อนไขทั้งหมดต้องจริง:
