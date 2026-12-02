@@ -604,9 +604,48 @@ class CalendarDialog(tk.Toplevel):
 
 
 # ---------------- Tkinter App ----------------
+class _QueuedAfter:
+    """handle of an after() requested from a worker thread (run later by the Tk main loop)"""
+    __slots__ = ("ms", "func", "args", "cancelled", "real_id")
+
+    def __init__(self, ms, func, args):
+        self.ms = ms
+        self.func = func
+        self.args = args
+        self.cancelled = False
+        self.real_id = None
+
+
+class _Frozen:
+    """read-only stand-in for a Tk variable (snapshot taken on the main thread)"""
+    __slots__ = ("_v",)
+
+    def __init__(self, v):
+        self._v = v
+
+    def get(self):
+        return self._v
+
+
+class _NullLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        # --- worker threads must never block on the Tk main loop ---
+        self._ui_q = queue.Queue()             # after() requests from worker threads
+        self._var_cache = {}                   # mirror of Tk vars, readable from any thread
+        self._prog_ctl_lock = threading.RLock()
+        self._safety_stop = threading.Event()  # stops the safety threads on close
+        self._safety_threads = {}
+        self._tele_path = None
+        self.after(30, self._drain_ui_q)
         # --- Sliding roof API base ---192.168.3.209:8000/api/gpio/23
         self.roof_api_base = "http://192.168.3.150:8000/door"
         self.limit_api_url = "http://192.168.3.150:8000/limit/status"
@@ -770,6 +809,13 @@ class App(tk.Tk):
         self._datalog_path     = None
         self._datalog_cur_date = None       # ISO date ของไฟล์ที่เปิดอยู่
         self._datalog_fail_ts  = 0.0        # cooldown log error เปิดไฟล์ไม่ได้
+        # file I/O runs on a dedicated writer thread (never on the Tk main thread:
+        # a slow/blocked write to the OneDrive-synced folder must not freeze the UI)
+        self._datalog_q        = queue.Queue()
+        self._datalog_io_lock  = threading.RLock()
+        self._datalog_thread   = threading.Thread(
+            target=self._datalog_writer_loop, daemon=True, name="DataLogWriter")
+        self._datalog_thread.start()
         self.datalog_enabled_var  = tk.BooleanVar(value=self.datalog_enabled)
         self.datalog_interval_var = tk.IntVar(value=self.datalog_interval)
         self.datalog_dir_var      = tk.StringVar(value=self.datalog_dir)
@@ -867,15 +913,13 @@ class App(tk.Tk):
         self._init_plots()
         self.after(200, self._drain_logs)
         self.after(500, self._update_clock_and_plot)
-        self.after(1000, self._temp_monitor_tick)
+        # temperature monitor runs on the SafetyMonitor thread (see _start_safety_threads)
         self.after(1000, self._ui_telemetry_tick)
 
         self.after(1000, self._auto_update_status)
 
-        self.after(1000, self._monitor_roof_during_fire)
-        # Rain sensor polling – เริ่มเฉพาะเมื่อ rain_enabled=True
-        if getattr(self, 'rain_enabled', True):
-            self.after(1000, self._poll_rain_sensor)
+        # during-fire roof monitor runs on the SafetyMonitor thread
+        # rain polling runs on the RainPoller thread (see _start_safety_threads)
         # Temp/RH sensor polling
         if getattr(self, 'sensor_enabled', True):
             self.after(2000, self._poll_sensor)
@@ -888,13 +932,17 @@ class App(tk.Tk):
         # Keep-awake watcher (กัน PC sleep ระหว่างมีโปรแกรมรัน)
         self.after(6000, self._keep_awake_tick)
 
-        self._poll_roof_status()
-        # self._monitor_roof_during_fire()
+        # roof status polling runs on the RoofStatusPoller thread (see _start_safety_threads)
 
         self.active_program_lock = threading.Lock()
         self.active_program_idx = None
 
         self._load_config_into_ui()
+        # mirror the Tk vars that automation reads, then start the safety loops on
+        # their own threads (roof status, rain, during-fire roof + temperature) so they
+        # keep working even if the UI thread is blocked
+        self._setup_var_cache()
+        self._start_safety_threads()
         if not self.programs:  # อย่างน้อย 1 โปรแกรม
             self.add_program()
 
@@ -1015,6 +1063,10 @@ class App(tk.Tk):
         try:
             self._roof_poll_stop = True
             self._rain_poll_stop = True
+            try:
+                self._safety_stop.set()          # stop RoofStatusPoller/RainPoller/SafetyMonitor
+            except Exception:
+                pass
             # หยุด network scan ที่อาจกำลังรันอยู่ (กัน callback หลังปิดหน้าต่าง)
             if hasattr(self, "_scan_stop_flag"):
                 self._scan_stop_flag.set()
@@ -1033,6 +1085,10 @@ class App(tk.Tk):
             self.stop_all_programs()
             self._stop_telemetry()
             self._datalog_stop.set()
+            try:
+                self._datalog_q.put_nowait(None)    # stop DataLogWriter
+            except Exception:
+                pass
             self._datalog_close()
             if self.laser:
                 self.laser.close()
@@ -3494,10 +3550,7 @@ class App(tk.Tk):
         if isinstance(dc, dict):
             aid = dc.pop(removed_idx, None)
             if aid is not None:
-                try:
-                    self.after_cancel(aid)
-                except Exception:
-                    pass
+                self._cancel_handle(aid)
             for k in sorted(k for k in dc.keys() if k > removed_idx):
                 dc[k - 1] = dc.pop(k)
 
@@ -4134,6 +4187,14 @@ class App(tk.Tk):
         return base, True
 
     def _datalog_close(self):
+        lock = self.__dict__.get("_datalog_io_lock")
+        if lock is not None:
+            with lock:
+                self._datalog_close_nolock()
+        else:
+            self._datalog_close_nolock()
+
+    def _datalog_close_nolock(self):
         fh = self._datalog_fh
         self._datalog_fh = None
         self._datalog_cur_date = None
@@ -4180,22 +4241,48 @@ class App(tk.Tk):
                 self._datalog_after_id = self.after(interval_ms, self._datalog_tick)
 
     def _datalog_write(self, d, l):
-        """เขียน 1 แถวลงไฟล์ (เรียกบน main thread เท่านั้น)"""
+        """สร้างแถวบน main thread (อ่าน Tk vars) แล้วส่งให้ writer thread เขียนไฟล์
+        — ไม่มี file I/O บน main thread"""
         if not getattr(self, "datalog_enabled", True) or self._datalog_stop.is_set():
             return
         try:
-            self._datalog_ensure_file()
-            if self._datalog_fh is not None:
-                csv.writer(self._datalog_fh).writerow(self._build_logger_row(d, l))
+            row = self._build_logger_row(d, l)
+        except Exception as e:
+            self.log(f"Data logger row error: {e}")
+            return
+        self._datalog_q.put(row)
+
+    def _datalog_write_row_io(self, row):
+        """เขียนแถวลงไฟล์ (บล็อก I/O — เรียกบน DataLogWriter thread เท่านั้น)"""
+        if not getattr(self, "datalog_enabled", True) or self._datalog_stop.is_set():
+            return
+        try:
+            with self._datalog_io_lock:
+                self._datalog_ensure_file()
+                if self._datalog_fh is None:
+                    return
+                csv.writer(self._datalog_fh).writerow(row)
                 self._datalog_fh.flush()
-                self._datalog_flash(datetime.now(TZ).strftime("%H:%M:%S"),
-                                    os.path.basename(self._datalog_path or ""))
+                fn = os.path.basename(self._datalog_path or "")
+            t = datetime.now(TZ).strftime("%H:%M:%S")
+            self.after(0, lambda t=t, fn=fn: self._datalog_flash(t, fn))
         except Exception as e:
             now_ts = time.monotonic()
             if now_ts - self._datalog_fail_ts >= 60.0:
                 self._datalog_fail_ts = now_ts
                 self.log(f"Data logger error: {e} (suppress next 60s)")
             self._datalog_close()                 # ปล่อย handle ให้ลองเปิดใหม่รอบหน้า
+
+    def _datalog_writer_loop(self):
+        """DataLogWriter thread: เขียนแถวจากคิวทีละแถว; None = หยุด"""
+        while True:
+            try:
+                row = self._datalog_q.get()
+            except Exception:
+                continue
+            if row is None:
+                break
+            self._datalog_write_row_io(row)
 
     def _start_datalog(self):
         """เริ่มลูปบันทึก (after-based) — เรียกครั้งเดียวตอนเปิดแอป"""
@@ -4247,15 +4334,19 @@ class App(tk.Tk):
         if self.record_var.get(): self._start_telemetry()
         else: self._stop_telemetry()
 
-    def _start_telemetry(self):
+    def _start_telemetry(self, path: str | None = None):
+        """เริ่ม Telemetry CSV — เรียกได้จาก UI (checkbox) หรือจาก runner thread (ส่ง path มา)"""
         if not self.laser:
-            messagebox.showwarning("Telemetry", "Device not connected.")
-            self.record_var.set(False); return
+            self._alert("Telemetry", "Device not connected — telemetry CSV not started.")
+            self._on_ui(self.record_var.set, False)
+            return
 
-        path = self.csv_name_var.get().strip() or self._default_csv_name()
+        if path is None:
+            path = str(self._cv("csv_name", "csv_name_var", "") or "").strip() or self._default_csv_name()
         if not os.path.isabs(path) and not path.startswith(getattr(self, "log_dir", LOG_DIR) + os.sep):
             path = os.path.join(getattr(self, "log_dir", LOG_DIR), path)
-            self.csv_name_var.set(path)
+        self._on_ui(self.csv_name_var.set, path)
+        self._tele_path = path
 
         os.makedirs(os.path.dirname(path), exist_ok=True)
 
@@ -4269,8 +4360,8 @@ class App(tk.Tk):
                         "In_Temp(C)", "In_RH(%)", "Out_Temp(C)", "Out_RH(%)"
                     ])
         except Exception as e:
-            messagebox.showerror("CSV", f"Cannot create CSV file: {e}")
-            self.record_var.set(False); return
+            self._alert("CSV", f"Cannot create CSV file: {e}", kind="error")
+            self._on_ui(self.record_var.set, False); return
 
         if self.tele_thread and self.tele_thread.is_alive():
             self.tele_stop.set()
@@ -4303,15 +4394,16 @@ class App(tk.Tk):
                 with self.manual_lock:
                     status_num = 1 if self.is_firing else 0
                 # qs = self.qsdelay_var.get().strip()
-                qs = (self.qsdelay_live_var.get().strip() if hasattr(self, "qsdelay_live_var") else self.qsdelay_var.get().strip())
+                qs = (str(self._cv("qsdelay_live", "qsdelay_live_var", "") or "").strip()
+                      or str(self._cv("qsdelay", "qsdelay_var", "") or "").strip())
                 
 
                 try:
-                    maxv = float(self.max_temp_var.get())
+                    maxv = float(self._cv("max_temp", "max_temp_var"))
                 except Exception:
                     maxv = None
                 try:
-                    max_dtemf = float(self.max_dtemf_var.get())
+                    max_dtemf = float(self._cv("max_dtemf", "max_dtemf_var"))
                 except Exception:
                     max_dtemf = None
 
@@ -4333,7 +4425,7 @@ class App(tk.Tk):
 
                 # overload: ตรวจทั้ง LTEMF และ DTEMF
                 try:
-                    temp_enabled = bool(self.temp_ctl_enabled.get())
+                    temp_enabled = bool(self._cv("temp_ctl_enabled", "temp_ctl_enabled", True))
                 except Exception:
                     temp_enabled = True
                 ltemf_over = (temp_enabled and l is not None and maxv is not None and l > maxv)
@@ -4390,7 +4482,7 @@ class App(tk.Tk):
                     ]
 
                     # เขียนไฟล์หลัก (Timer หรือ Manual ปกติ)
-                    main_path = self.csv_name_var.get().strip()
+                    main_path = self._tele_path or self._default_csv_name()
                     with open(main_path, "a", newline="", encoding="utf-8") as f:
                         csv.writer(f).writerow(row)
 
@@ -4517,74 +4609,67 @@ class App(tk.Tk):
             return self.last_ltemf
 
     def _temp_monitor_tick(self):
-        """เช็คอุณหภูมิทุก 1 วินาที
+        """ตรวจอุณหภูมิหนึ่งรอบ — เรียกทุก 1 วินาทีจาก SafetyMonitor thread
         - DTEMF > max_dtemf → STANDBY ทันที (Diode อันตราย)
         - LTEMF > max_ltemf → STANDBY ทันที (ตัวเครื่องร้อน)
         - CSV ยังทำงานต่อในทั้งสองกรณี
         """
-        try:
-            if self.temp_ctl_enabled.get():
-                hysteresis = 0.3
+        if self._cv("temp_ctl_enabled", "temp_ctl_enabled", True):
+            hysteresis = 0.3
 
-                # ---- อ่านค่าทั้งสองแบบ quiet (non-blocking) ----
-                lval = self.last_ltemf   # ใช้ cache จาก telemetry tick
-                dval = self.last_dtemf
+            lval = self.last_ltemf   # cache จาก telemetry
+            dval = self.last_dtemf
 
-                try:
-                    max_ltemf = float(self.max_temp_var.get())
-                except Exception:
-                    max_ltemf = 32.5
-                try:
-                    max_dtemf = float(self.max_dtemf_var.get())
-                except Exception:
-                    max_dtemf = 35.0
+            try:
+                max_ltemf = float(self._cv("max_temp", "max_temp_var", 32.5))
+            except Exception:
+                max_ltemf = 32.5
+            try:
+                max_dtemf = float(self._cv("max_dtemf", "max_dtemf_var", 35.0))
+            except Exception:
+                max_dtemf = 35.0
 
-                # ---- ตรวจ DTEMF (สำคัญกว่า ทำก่อน) ----
-                if dval is not None:
-                    if dval > max_dtemf and not self._dtemf_alarm_active:
-                        self._dtemf_alarm_active = True
-                        with self.manual_lock:
-                            self.is_firing = False
-                        self._append_status_point(0)
-                        self._send("$STANDBY")
-                        self.log(f"⚠ Over-Temp DTEMF: {dval:.2f} °C > {max_dtemf:.2f} °C → STANDBY")
-                        self.after(5000, self._delayed_roof_close)
-                        self._ui_call(self._show_overheat_popup_dual,
-                                      "DTEMF", dval, max_dtemf, lval, max_ltemf)
-                    elif dval <= (max_dtemf - hysteresis) and self._dtemf_alarm_active:
-                        self._dtemf_alarm_active = False
-                        self.log(f"✅ DTEMF back to normal: {dval:.2f} °C")
-                        if not self._temp_alarm_active:
-                            self._ui_call(self._hide_overheat_popup)
+            # ---- ตรวจ DTEMF (สำคัญกว่า ทำก่อน) ----
+            if dval is not None:
+                if dval > max_dtemf and not self._dtemf_alarm_active:
+                    self._dtemf_alarm_active = True
+                    with self.manual_lock:
+                        self.is_firing = False
+                    self._on_ui(self._append_status_point, 0)
+                    self._send("$STANDBY")
+                    self.log(f"⚠ Over-Temp DTEMF: {dval:.2f} °C > {max_dtemf:.2f} °C → STANDBY")
+                    self._delayed_close_later(5.0)
+                    self._ui_call(self._show_overheat_popup_dual,
+                                  "DTEMF", dval, max_dtemf, lval, max_ltemf)
+                elif dval <= (max_dtemf - hysteresis) and self._dtemf_alarm_active:
+                    self._dtemf_alarm_active = False
+                    self.log(f"✅ DTEMF back to normal: {dval:.2f} °C")
+                    if not self._temp_alarm_active:
+                        self._ui_call(self._hide_overheat_popup)
 
-                # ---- ตรวจ LTEMF ----
-                if lval is not None:
-                    if lval > max_ltemf and not self._temp_alarm_active:
-                        self._temp_alarm_active = True
-                        with self.manual_lock:
-                            self.is_firing = False
-                        self._append_status_point(0)
-                        self._send("$STANDBY")
-                        self.log(f"⚠ Over-Temp LTEMF: {lval:.2f} °C > {max_ltemf:.2f} °C → STANDBY")
-                        self.after(5000, self._delayed_roof_close)
-                        self._ui_call(self._show_overheat_popup_dual,
-                                      "LTEMF", lval, max_ltemf, dval, max_dtemf)
-                    elif lval <= (max_ltemf - hysteresis) and self._temp_alarm_active:
-                        self._temp_alarm_active = False
-                        self.log(f"✅ LTEMF back to normal: {lval:.2f} °C")
-                        if not self._dtemf_alarm_active:
-                            self._ui_call(self._hide_overheat_popup)
-
-            else:
-                # Temp Control ปิด → reset alarm ทั้งคู่
-                self._temp_alarm_active  = False
-                self._dtemf_alarm_active = False
-                try:
-                    self._ui_call(self._hide_overheat_popup)
-                except Exception:
-                    pass
-        finally:
-            self.after(1000, self._temp_monitor_tick)
+            # ---- ตรวจ LTEMF ----
+            if lval is not None:
+                if lval > max_ltemf and not self._temp_alarm_active:
+                    self._temp_alarm_active = True
+                    with self.manual_lock:
+                        self.is_firing = False
+                    self._on_ui(self._append_status_point, 0)
+                    self._send("$STANDBY")
+                    self.log(f"⚠ Over-Temp LTEMF: {lval:.2f} °C > {max_ltemf:.2f} °C → STANDBY")
+                    self._delayed_close_later(5.0)
+                    self._ui_call(self._show_overheat_popup_dual,
+                                  "LTEMF", lval, max_ltemf, dval, max_dtemf)
+                elif lval <= (max_ltemf - hysteresis) and self._temp_alarm_active:
+                    self._temp_alarm_active = False
+                    self.log(f"✅ LTEMF back to normal: {lval:.2f} °C")
+                    if not self._dtemf_alarm_active:
+                        self._ui_call(self._hide_overheat_popup)
+        else:
+            # Temp Control ปิด → reset alarm ทั้งคู่
+            if self._temp_alarm_active or self._dtemf_alarm_active:
+                self._ui_call(self._hide_overheat_popup)
+            self._temp_alarm_active = False
+            self._dtemf_alarm_active = False
 
     # ---------- Logs & clock ----------
     def clear_terminal(self): self.log_text.delete("1.0", tk.END)
@@ -4893,7 +4978,7 @@ class App(tk.Tk):
         try:
             if s_dt is None:
                 return None
-            if not self.roof_auto_sched_var.get():
+            if not self._roof_auto_on():
                 return s_dt
             if not self._is_safety_fire_enabled():
                 return s_dt
@@ -4920,7 +5005,7 @@ class App(tk.Tk):
     def clear_dtemf_cache(self):
         self.last_dtemf = None
         try:
-            self.lbl_dtemf.config(text="-")
+            self._on_ui(self.lbl_dtemf.config, text="-")
         except Exception:
             pass
 
@@ -4932,13 +5017,13 @@ class App(tk.Tk):
     def _maybe_run_monday_warmup(self, idx: int, mode_now: str, start_dt: datetime):
         if mode_now not in ("weekdays", "weekday"):
             return
-        if not bool(self.monday_warmup_enabled_var.get()):
+        if not bool(self._cv("monday_warmup_enabled", "monday_warmup_enabled_var", False)):
             return
         if start_dt.weekday() != 0:
             return
 
-        lead_min = max(0, int(self.monday_warmup_lead_min_var.get()))
-        threshold = float(self.monday_warmup_threshold_var.get())
+        lead_min = max(0, int(self._cv("monday_warmup_lead_min", "monday_warmup_lead_min_var", 30)))
+        threshold = float(self._cv("monday_warmup_threshold", "monday_warmup_threshold_var", 26.9))
         warmup_dt = start_dt - timedelta(minutes=lead_min)
         now_dt = datetime.now(TZ)
 
@@ -4980,7 +5065,7 @@ class App(tk.Tk):
     def _finalize_friday_weekday_window(self, idx: int, mode_now: str, start_dt: datetime):
         if mode_now not in ("weekdays", "weekday"):
             return
-        if not bool(self.monday_warmup_enabled_var.get()):
+        if not bool(self._cv("monday_warmup_enabled", "monday_warmup_enabled_var", False)):
             return
         if start_dt.weekday() != 4:
             return
@@ -4999,8 +5084,27 @@ class App(tk.Tk):
     def compute_next_occurrence(self, idx: int, now_dt: datetime):
         if idx < 0 or idx >= len(self.programs):
             return None, None
+        return self._next_occurrence_for(self.programs[idx], now_dt)
 
-        v = self.programs[idx]
+    @staticmethod
+    def _program_snapshot(v: dict) -> dict:
+        """plain copy of a program's schedule fields, taken on the main thread at Start;
+        the runner thread reads this instead of Tk vars (fields are locked while running)"""
+        def g(k, default=""):
+            try:
+                return v[k].get()
+            except Exception:
+                return default
+        return {
+            "mode": _Frozen(str(g("mode", "everyday"))),
+            "start": _Frozen(str(g("start", "00:00"))),
+            "end": _Frozen(str(g("end", "00:00"))),
+            "once_date": _Frozen(str(g("once_date", ""))),
+            "sel_dates": set(v.get("sel_dates") or []),
+        }
+
+    def _next_occurrence_for(self, v: dict, now_dt: datetime):
+        """v = program dict (Tk vars) or a _program_snapshot (works the same)"""
         mode = v["mode"].get().lower()
         start_hhmm = v["start"].get().strip()
         end_hhmm = v["end"].get().strip()
@@ -5175,13 +5279,8 @@ class App(tk.Tk):
                 pass
 
         if not self.laser:
-            try:
-                messagebox.showwarning(
-                    "Laser Not Connected",
-                    "Laser is not connected.\nPlease click Connect before starting the program."
-                )
-            except Exception:
-                pass
+            self._alert("Laser Not Connected",
+                        "Laser is not connected.\nPlease click Connect before starting the program.")
             try:
                 self._sched_log(idx, "Start blocked: Laser not connected")
             except Exception:
@@ -5190,14 +5289,9 @@ class App(tk.Tk):
 
         # ตรวจฝนก่อน: ถ้ามีฝนอยู่จะยังไม่ start
         if self.is_raining_now():
-            try:
-                messagebox.showwarning(
-                    "Rain Detected",
-                    "Cannot start the scheduled program while it is raining.\n"
-                    "Please wait until rain stops before starting."
-                )
-            except Exception:
-                pass
+            self._alert("Rain Detected",
+                        "Cannot start the scheduled program while it is raining.\n"
+                        "Please wait until rain stops before starting.")
             self._sched_log(idx, "⛔ Start blocked: Rain sensor active")
             return
 
@@ -5212,7 +5306,7 @@ class App(tk.Tk):
         if v["mode"].get().lower() == "24h":
             ok, msg = self._recompute_h24(v)
             if not ok:
-                messagebox.showerror("Invalid 24H", msg)
+                self._alert("Invalid 24H", msg, kind="error")
                 self._sched_log(idx, f"Start blocked (24H): {msg}")
                 return
 
@@ -5220,16 +5314,16 @@ class App(tk.Tk):
             fire_ms = self._minutes_text_to_ms(v["fire_ms"].get())
             rest_ms = self._minutes_text_to_ms(v["rest_ms"].get())
         except Exception as e:
-            messagebox.showerror("Invalid inputs", str(e))
+            self._alert("Invalid inputs", str(e), kind="error")
             self._sched_log(idx, f"Start blocked: invalid Fire/Rest value: {e}")
             return
 
         if fire_ms <= 0:
-            messagebox.showerror("Invalid inputs", "Fire duration must be greater than 0 minutes.")
+            self._alert("Invalid inputs", "Fire duration must be greater than 0 minutes.", kind="error")
             self._sched_log(idx, "Start blocked: Fire duration <= 0")
             return
         if rest_ms < 0:
-            messagebox.showerror("Invalid inputs", "Rest duration must not be negative.")
+            self._alert("Invalid inputs", "Rest duration must not be negative.", kind="error")
             self._sched_log(idx, "Start blocked: Rest duration < 0")
             return
 
@@ -5240,6 +5334,10 @@ class App(tk.Tk):
         # ใช้ event ที่เก็บใน dict (จะได้สั่งหยุดจาก stop_program ได้)
         v["manager_stop"] = threading.Event()
 
+        # snapshot of the schedule (runner thread must not read Tk vars)
+        snap = self._program_snapshot(v)
+        snap_mode = snap["mode"].get().lower()
+
         def runner():
             self._sched_log(idx, "MANAGER START")
             while not v["manager_stop"].is_set():
@@ -5249,7 +5347,7 @@ class App(tk.Tk):
 
                 now_dt = datetime.now(TZ)
 
-                s_dt, e_dt = self.compute_next_occurrence(idx, now_dt)
+                s_dt, e_dt = self._next_occurrence_for(snap, now_dt)
 
                 if not s_dt:
                     self._sched_log(idx, "No next occurrence (program finished by its rules)")
@@ -5259,14 +5357,14 @@ class App(tk.Tk):
                 if s_dt <= now_dt < e_dt:
                     aligned = self._next_fire_time(now_dt, s_dt, e_dt, fire_ms, rest_ms)
                     if aligned is None:
-                        mode_now0 = v["mode"].get().lower()
+                        mode_now0 = snap_mode
                         if mode_now0 == "once":
                             # Once → ไม่มีรอบยิงเหลือ จบโปรแกรม
                             self._sched_log(idx, "No remaining fire time in the current window")
                             break
                         # โหมดวนรอบ → ข้ามช่วงท้ายที่ไม่มีรอบยิง ไปหน้าต่างถัดไป
                         self._sched_log(idx, "No fire cycles left in this window → skipping to the next window")
-                        s_dt, e_dt = self.compute_next_occurrence(idx, e_dt)
+                        s_dt, e_dt = self._next_occurrence_for(snap, e_dt)
                         if not s_dt:
                             break
                         now_dt = datetime.now(TZ)
@@ -5285,7 +5383,7 @@ class App(tk.Tk):
                     if s_adj is None:
                         self._sched_log(
                             idx, "Started mid-window: no cycle leaves time to pre-open the roof in this window → next window")
-                        s_dt, e_dt = self.compute_next_occurrence(idx, e_dt)
+                        s_dt, e_dt = self._next_occurrence_for(snap, e_dt)
                         if not s_dt:
                             self._sched_log(idx, "No next occurrence (program finished)")
                             break
@@ -5320,7 +5418,7 @@ class App(tk.Tk):
 
                     now2 = datetime.now(TZ)
                     try:
-                        self._maybe_run_monday_warmup(idx, v["mode"].get().lower(), s_dt)
+                        self._maybe_run_monday_warmup(idx, snap_mode, s_dt)
                     except Exception as e:
                         self._sched_log(idx, f"Monday warmup logic error: {e}")
 
@@ -5346,9 +5444,8 @@ class App(tk.Tk):
                 # ===== เริ่ม CSV/telemetry ของโปรแกรมนี้ (หลัง claim active เท่านั้น) =====
                 stamp = s_dt.strftime('%Y%m%d_%H%M%S')
                 csvname = os.path.join(getattr(self, "log_dir", LOG_DIR), f"telemetry_sched_P{idx+1}_{stamp}.csv")
-                self.csv_name_var.set(csvname)
-                self.record_var.set(True)
-                self._start_telemetry()
+                self._on_ui(self.record_var.set, True)
+                self._start_telemetry(path=csvname)
                 self.tele_owner_idx = idx
                 self._sched_log(idx, f"CSV START → {csvname}")
 
@@ -5475,7 +5572,7 @@ class App(tk.Tk):
                 fr.join()
 
                 try:
-                    self._finalize_friday_weekday_window(idx, v["mode"].get().lower(), s_dt)
+                    self._finalize_friday_weekday_window(idx, snap_mode, s_dt)
                 except Exception as e:
                     self._sched_log(idx, f"Friday finalize logic error: {e}")
 
@@ -5485,7 +5582,7 @@ class App(tk.Tk):
                 # ปิด CSV ถ้ายังเป็นของโปรแกรมนี้
                 if self.tele_owner_idx == idx:
                     self._stop_telemetry()
-                    self.record_var.set(False)
+                    self._on_ui(self.record_var.set, False)
                     self._sched_log(idx, "CSV STOP (end of schedule)")
 
                 v["active_thread"] = None
@@ -5496,7 +5593,7 @@ class App(tk.Tk):
                         self.active_program_idx = None
 
                 # ตรวจโหมดโปรแกรมปัจจุบัน
-                mode_now = self.programs[idx]["mode"].get().lower() if (0 <= idx < len(self.programs)) else "once"
+                mode_now = snap_mode
 
                 # เตรียมตัวแปรสำหรับดูว่ามีรอบถัดไปไหม
                 next_s = None
@@ -5505,7 +5602,7 @@ class App(tk.Tk):
                 # (24h ต้องอยู่ในลิสต์นี้ด้วย ไม่งั้นจะหยุดหลังจบวันแรก)
                 if not v["manager_stop"].is_set() and mode_now in ("everyday", "weekdays", "selectday", "24h"):
                     try:
-                        next_s, _ = self.compute_next_occurrence(idx, datetime.now(TZ))
+                        next_s, _ = self._next_occurrence_for(snap, datetime.now(TZ))
                     except Exception as e:
                         self._sched_log(idx, f"Failed to compute next occurrence: {e}")
                         next_s = None
@@ -5540,6 +5637,11 @@ class App(tk.Tk):
         v["runner"].start()
 
     def stop_program(self, idx: int):
+        """หยุดโปรแกรม — เรียกได้ทั้งจาก UI และจาก worker (เช่น RainPoller); serialize ด้วย lock"""
+        with self._ctl_lock():
+            return self._stop_program_impl(idx)
+
+    def _stop_program_impl(self, idx: int):
         if idx < 0 or idx >= len(self.programs):
             return
         v = self.programs[idx]
@@ -5611,18 +5713,18 @@ class App(tk.Tk):
 
         with self.manual_lock:
             self.is_firing = False
-        self._append_status_point(0)
+        self._on_ui(self._append_status_point, 0)
 
         with self.active_program_lock:
             if self.active_program_idx == idx:
                 self.active_program_idx = None
 
-        self._set_program_editable(v, True)
+        self._on_ui(self._set_program_editable, v, True)
         self._sched_log(idx, "Program unlocked (Stop)")
 
         if self.tele_thread and self.tele_thread.is_alive() and self.tele_owner_idx == idx:
             self._stop_telemetry()
-            self.record_var.set(False)
+            self._on_ui(self.record_var.set, False)
             self._sched_log(idx, "CSV STOP (by Stop Program)")
         
 
@@ -6012,16 +6114,10 @@ class App(tk.Tk):
     # ---- Sliding Roof public actions ----
     def roof_open(self):
         if self.is_raining_now():
-            def _warn():
-                try:
-                    messagebox.showwarning(
-                        "Rain Detected",
+            # ปุ่มที่ผู้ใช้กด → message box ตามเดิม; ระบบอัตโนมัติ → แจ้งแบบไม่ต้องกด OK
+            self._alert("Rain Detected",
                         "Cannot open the roof while it is raining.\n"
-                        "Please wait until rain stops."
-                    )
-                except Exception:
-                    pass
-            self.after(0, _warn)
+                        "Please wait until rain stops.")
             self.log("⛔ Roof OPEN blocked: Rain sensor reports active rainfall.")
             return
         self.roof_client.post_open(on_result=self._on_roof_result)
@@ -6119,11 +6215,11 @@ class App(tk.Tk):
         ส่วนฝั่ง 'เปิด' (prefire) ยังคงต้องใช้ roof_auto_sched_var อย่างเดียวตามเดิม
         """
         try:
-            a = bool(self.roof_auto_sched_var.get())
+            a = bool(self._roof_auto_on())
         except Exception:
             a = False
         try:
-            b = bool(self.roof_auto_ctrl_var.get())
+            b = bool(self._cv("roof_auto_ctrl", "roof_auto_ctrl_var", False))
         except Exception:
             b = False
         return a or b
@@ -6149,8 +6245,11 @@ class App(tk.Tk):
             try:
                 # เก็บ handle แยกตามโปรแกรม เพื่อให้ยกเลิกได้โดยไม่กระทบโปรแกรมอื่น
                 self._cancel_delayed_roof_close(idx)
-                aid = self.after(5000, lambda i=idx: self._delayed_roof_close(i))
-                self._delayed_close_after_ids[idx] = aid
+                # threading.Timer (not Tk after): must fire even if the UI thread is blocked
+                t = threading.Timer(5.0, lambda i=idx: self._delayed_roof_close(i))
+                t.daemon = True
+                t.start()
+                self._delayed_close_after_ids[idx] = t
             except Exception as e:
                 try:
                     self.log(f"schedule roof_close failed ({reason}): {e}")
@@ -6169,10 +6268,7 @@ class App(tk.Tk):
         for k in keys:
             aid = d.pop(k, None)
             if aid is not None:
-                try:
-                    self.after_cancel(aid)
-                except Exception:
-                    pass
+                self._cancel_handle(aid)
 
     def _delayed_roof_close(self, idx: int | None = None):
         # """เรียกปิดหลังคาหลังหน่วงเวลา"""
@@ -6207,7 +6303,7 @@ class App(tk.Tk):
         if t_old and getattr(t_old, 'is_alive', lambda: False)():
             try: t_old.cancel()
             except Exception: pass
-        if not self.roof_auto_sched_var.get():
+        if not self._roof_auto_on():
             return
         if not self.laser:              # ยังไม่ connect → ไม่ตั้ง
             return
@@ -6246,7 +6342,7 @@ class App(tk.Tk):
 
             # Safety off → ไม่บังคับ/ไม่รอ roof (เปิดให้ครั้งเดียวพอ)
             if not self._is_safety_fire_enabled():
-                if self.roof_auto_sched_var.get():
+                if self._roof_auto_on():
                     self._external_on()
                 self.log("Safety Fire = OFF: Roof not ON (prefire popup suppressed, allow firing)")
                 return
@@ -6265,7 +6361,7 @@ class App(tk.Tk):
                 if self.is_raining_now():
                     self._sched_log(idx, "⛔ prefire cancelled during retry: raining")
                     return
-                if self.roof_auto_sched_var.get():
+                if self._roof_auto_on():
                     self._external_on()        # POST เปิดหลังคา (ลองเปิดซ้ำได้ — idempotent)
                 if self._wait_roof_on(timeout=per_wait, interval=0.5):
                     opened = True
@@ -6307,7 +6403,7 @@ class App(tk.Tk):
         if t_old and getattr(t_old, 'is_alive', lambda: False)():
             try: t_old.cancel()
             except Exception: pass
-        if not self.roof_auto_sched_var.get():
+        if not self._roof_auto_on():
             return
         if not self._is_program_active(idx):
             self._sched_log(idx, "postrest not scheduled: program already stopped")
@@ -6319,7 +6415,7 @@ class App(tk.Tk):
             if not self._is_program_active(idx):
                 self._sched_log(idx, "⛔ postrest cancelled: program stopped → not closing the roof")
                 return
-            if self.roof_auto_sched_var.get():
+            if self._roof_auto_on():
                 self._external_off()
         t = threading.Timer(float(getattr(self, "roof_postclose_sec", 3)), _go)
         t.daemon = True
@@ -6345,6 +6441,10 @@ class App(tk.Tk):
         try:
             self._roof_poll_stop = True
             self._rain_poll_stop = True
+            try:
+                self._safety_stop.set()          # stop RoofStatusPoller/RainPoller/SafetyMonitor
+            except Exception:
+                pass
             # หยุด network scan ที่อาจกำลังรันอยู่ (กัน callback หลังปิดหน้าต่าง)
             if hasattr(self, "_scan_stop_flag"):
                 self._scan_stop_flag.set()
@@ -6364,6 +6464,10 @@ class App(tk.Tk):
             self._stop_telemetry()
             # หยุด data logger + ปล่อยล็อกไฟล์
             self._datalog_stop.set()
+            try:
+                self._datalog_q.put_nowait(None)    # stop DataLogWriter
+            except Exception:
+                pass
             self._datalog_close()
             # flush event log ที่ค้างในคิวแล้วหยุด writer thread
             try:
@@ -6375,6 +6479,240 @@ class App(tk.Tk):
         except Exception:
             pass
         self.destroy()
+
+    # ------------------------------------------------------------------ #
+    #  Thread safety: worker threads must never block on the Tk main loop #
+    # ------------------------------------------------------------------ #
+    def after(self, ms, func=None, *args):
+        """Thread-aware after(): on the main thread it is the normal Tk after();
+        from a worker thread the request is queued for the main loop and this
+        returns immediately. (A plain Tk call from a worker waits for the main
+        loop — that froze the whole schedule while the UI was blocked, 2026-12-02.)"""
+        if threading.current_thread() is threading.main_thread() or "_ui_q" not in self.__dict__:
+            return tk.Tk.after(self, ms, func, *args)
+        if func is None:                       # after(ms) == sleep
+            time.sleep(max(0, ms) / 1000.0)
+            return None
+        h = _QueuedAfter(ms, func, args)
+        self._ui_q.put(("after", h))
+        return h
+
+    def after_cancel(self, id):
+        if isinstance(id, _QueuedAfter):
+            id.cancelled = True                # re-checked when it fires
+            rid = id.real_id
+            if rid is not None:
+                if threading.current_thread() is threading.main_thread():
+                    try:
+                        tk.Tk.after_cancel(self, rid)
+                    except Exception:
+                        pass
+                else:
+                    self._ui_q.put(("cancel", rid))
+            return None
+        if threading.current_thread() is threading.main_thread() or "_ui_q" not in self.__dict__:
+            return tk.Tk.after_cancel(self, id)
+        self._ui_q.put(("cancel", id))
+        return None
+
+    def _drain_ui_q(self):
+        """main thread, every 30 ms: run the after() requests queued by worker threads"""
+        try:
+            while True:
+                kind, obj = self._ui_q.get_nowait()
+                try:
+                    if kind == "after":
+                        if obj.cancelled:
+                            continue
+
+                        def _fire(h=obj):
+                            if not h.cancelled:
+                                h.func(*h.args)
+                        obj.real_id = tk.Tk.after(self, obj.ms, _fire)
+                    elif kind == "cancel":
+                        tk.Tk.after_cancel(self, obj)
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        try:
+            tk.Tk.after(self, 30, self._drain_ui_q)
+        except Exception:
+            pass
+
+    def _on_ui(self, fn, *args, **kwargs):
+        """run fn on the UI thread: directly if already there, otherwise queued"""
+        if threading.current_thread() is threading.main_thread():
+            return fn(*args, **kwargs)
+        self.after(0, lambda: fn(*args, **kwargs))
+        return None
+
+    def _cv(self, key, var_attr=None, default=None):
+        """read a Tk variable safely from any thread:
+        main thread -> the variable itself; worker -> the cached copy (kept in sync by
+        a write trace); no cache entry (tests / before setup) -> the variable."""
+        d = self.__dict__
+        if var_attr and var_attr in d and threading.current_thread() is threading.main_thread():
+            try:
+                return d[var_attr].get()
+            except Exception:
+                pass
+        cache = d.get("_var_cache")
+        if cache and key in cache:
+            return cache[key]
+        if var_attr and var_attr in d:
+            try:
+                return d[var_attr].get()
+            except Exception:
+                pass
+        return default
+
+    # Tk vars read by automation / safety threads (mirrored into _var_cache)
+    _WATCHED_VARS = (
+        ("safety_fire_enabled",     "safety_fire_enabled_var"),
+        ("roof_auto_sched",         "roof_auto_sched_var"),
+        ("roof_auto_ctrl",          "roof_auto_ctrl_var"),
+        ("monday_warmup_enabled",   "monday_warmup_enabled_var"),
+        ("monday_warmup_lead_min",  "monday_warmup_lead_min_var"),
+        ("monday_warmup_threshold", "monday_warmup_threshold_var"),
+        ("temp_ctl_enabled",        "temp_ctl_enabled"),
+        ("max_temp",                "max_temp_var"),
+        ("max_dtemf",               "max_dtemf_var"),
+        ("qsdelay_live",            "qsdelay_live_var"),
+        ("qsdelay",                 "qsdelay_var"),
+    )
+
+    def _setup_var_cache(self):
+        """mirror the watched Tk vars into self._var_cache (main thread, once)"""
+        cache = self.__dict__.setdefault("_var_cache", {})
+        for key, attr in self._WATCHED_VARS:
+            var = self.__dict__.get(attr)
+            if var is None:
+                continue
+
+            def _upd(*_a, k=key, v=var):
+                try:
+                    cache[k] = v.get()
+                except Exception:
+                    pass   # keep the last valid value (e.g. while a field is being edited)
+            _upd()
+            try:
+                var.trace_add("write", _upd)
+            except Exception:
+                pass
+
+    def _roof_auto_on(self) -> bool:
+        return bool(self._cv("roof_auto_sched", "roof_auto_sched_var", False))
+
+    def _ctl_lock(self):
+        lk = self.__dict__.get("_prog_ctl_lock")
+        return lk if lk is not None else _NullLock()
+
+    def _cancel_handle(self, h):
+        """cancel a delayed action: threading.Timer or Tk after-id"""
+        if h is None:
+            return
+        try:
+            if hasattr(h, "cancel") and not isinstance(h, str):
+                h.cancel()
+            else:
+                self.after_cancel(h)
+        except Exception:
+            pass
+
+    def _delayed_close_later(self, delay_s: float = 5.0):
+        """roof close after a delay on a threading.Timer (fires even if the UI is blocked)"""
+        t = threading.Timer(delay_s, self._delayed_roof_close)
+        t.daemon = True
+        t.start()
+        return t
+
+    def _alert(self, title: str, message: str, kind: str = "warning"):
+        """a user action on the UI thread -> normal message box;
+        automatic paths (auto-restart, worker threads) -> non-blocking notice"""
+        if (threading.current_thread() is threading.main_thread()
+                and not self.__dict__.get("_in_auto_restart", False)):
+            try:
+                (messagebox.showerror if kind == "error" else messagebox.showwarning)(title, message)
+            except Exception:
+                pass
+        else:
+            self._notify(title, message)
+
+    def _notify(self, title: str, message: str):
+        """non-blocking notice (nothing waits for OK) — safe from any thread"""
+        try:
+            self.log(f"[{title}] " + str(message).replace("\n", " "))
+        except Exception:
+            pass
+        self._on_ui(self._show_notice, title, message)
+
+    def _show_notice(self, title: str, message: str):
+        wins = self.__dict__.setdefault("_notice_wins", {})
+        old = wins.pop(title, None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.destroy()
+            except Exception:
+                pass
+        try:
+            win = tk.Toplevel(self)
+        except Exception:
+            return
+        wins[title] = win
+        win.title(title)
+        try:
+            win.attributes("-topmost", True)
+        except Exception:
+            pass
+        win.resizable(False, False)
+        ts = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=title, font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        ttk.Label(frm, text=f"{message}\n\nDetected at: {ts} (UTC+7)",
+                  justify="left").pack(anchor="w", pady=(6, 8))
+
+        def _close():
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+            if wins.get(title) is win:
+                wins.pop(title, None)
+        ttk.Button(frm, text="OK", command=_close).pack(anchor="e")
+        win.protocol("WM_DELETE_WINDOW", _close)
+        win.after(60000, _close)            # auto-close after 60 s
+
+    def _ensure_safety_thread(self, name, target):
+        threads = self.__dict__.setdefault("_safety_threads", {})
+        t = threads.get(name)
+        if t is not None and t.is_alive():
+            return t
+        t = threading.Thread(target=target, daemon=True, name=name)
+        threads[name] = t
+        t.start()
+        return t
+
+    def _start_safety_threads(self):
+        self._ensure_safety_thread("RoofStatusPoller", self._roof_status_loop)
+        self._ensure_safety_thread("RainPoller", self._rain_loop)
+        self._ensure_safety_thread("SafetyMonitor", self._safety_monitor_loop)
+
+    def _safety_monitor_loop(self):
+        """SafetyMonitor thread: during-fire roof check + over-temperature check, 1 s"""
+        stop = self._safety_stop
+        while not stop.wait(1.0):
+            try:
+                self._monitor_roof_during_fire()
+            except Exception as e:
+                self.log(f"Roof monitor error: {e}")
+            try:
+                self._temp_monitor_tick()
+            except Exception as e:
+                self.log(f"Temp monitor error: {e}")
 
     def _ui_call(self, fn, *args, **kwargs):
         try:
@@ -6512,8 +6850,7 @@ class App(tk.Tk):
             self._rain_poll_inflight = False
             self._rain_last_ok_ts = None
             self._rain_fail_count = 0
-            interval_ms = max(1, int(getattr(self, "rain_poll_interval", 1))) * 1000
-            self.after(interval_ms, self._poll_rain_sensor)
+            self._poll_rain_sensor()          # make sure the RainPoller thread runs
             self.log("🌧 Rain Sensor: ENABLED")
             # คืนสถานะ UI
             self._show_rain_na()
@@ -6537,81 +6874,70 @@ class App(tk.Tk):
             self.log("🌧 Rain Sensor: DISABLED")
 
     def _poll_rain_sensor(self):
-        """เรียกทุก 1 วินาที – spawn daemon thread; ไม่บล็อก UI
-        เมื่อ API ล้มเหลว: เก็บค่าล่าสุดไว้ (grace period 10 วิ) ก่อนแสดง N/A
-        """
-        if not getattr(self, "rain_enabled", True):
-            return
-        if getattr(self, "_rain_poll_stop", False):
-            return
-        if getattr(self, "_rain_poll_inflight", False):
-            interval_ms = max(1, int(getattr(self, "rain_poll_interval", 1))) * 1000
-            self.after(interval_ms, self._poll_rain_sensor)
-            return
+        """เริ่ม RainPoller thread (ถ้ายังไม่รัน) — ไม่ผูกกับ UI thread"""
+        self._ensure_safety_thread("RainPoller", self._rain_loop)
 
-        self._rain_poll_inflight = True
+    def _rain_loop(self):
+        """RainPoller thread: อ่าน rain API ทุก rain_poll_interval วินาที"""
+        stop = self._safety_stop
+        while not stop.is_set():
+            if getattr(self, "rain_enabled", True) and not getattr(self, "_rain_poll_stop", False):
+                try:
+                    self._rain_poll_once()
+                except Exception:
+                    pass
+            stop.wait(max(1, int(getattr(self, "rain_poll_interval", 1))))
+
+    def _rain_poll_once(self):
+        """อ่าน rain API หนึ่งครั้ง (บน RainPoller thread)
+        เจอฝนใหม่ → สั่ง safety actions บน thread นี้ทันที (หยุดโปรแกรม/STANDBY/ปิดหลังคา)
+        ไม่ต้องรอ UI thread; API ล้มเหลว → คงค่าล่าสุดไว้ใน grace period ก่อนแสดง N/A"""
         RAIN_STALE_SEC = float(getattr(self, "rain_stale_sec", 10.0))
+        timeout = float(getattr(self, "rain_api_timeout", 2.5))
+        data = self._fetch_rain_data(timeout=timeout)
+        if data and data.get("ok"):
+            api_raining = bool(data.get("is_raining", False))
+            online     = bool(data.get("online", False))
+            intensity  = float((data.get("intensity") or {}).get("value", 0.0))
+            total      = float(((data.get("accumulation") or {}).get("total") or {}).get("value", 0.0))
+            ts         = self._format_rain_timestamp_utc7(data.get("timestamp", ""))
 
-        def worker():
-            timeout = float(getattr(self, "rain_api_timeout", 2.5))
-            data = self._fetch_rain_data(timeout=timeout)
-            try:
-                if data and data.get("ok"):
-                    api_raining = bool(data.get("is_raining", False))
-                    online     = bool(data.get("online", False))
-                    intensity  = float((data.get("intensity") or {}).get("value", 0.0))
-                    total      = float(((data.get("accumulation") or {}).get("total") or {}).get("value", 0.0))
-                    ts         = self._format_rain_timestamp_utc7(data.get("timestamp", ""))
+            # final decision = API flag OR app-side intensity override
+            is_raining = self._decide_raining(api_raining, intensity)
 
-                    # final decision = API flag OR app-side intensity override
-                    is_raining = self._decide_raining(api_raining, intensity)
+            prev_raining = getattr(self, "_rain_is_raining", False)
 
-                    prev_raining = getattr(self, "_rain_is_raining", False)
+            # บันทึกเวลาเห็นฝนล่าสุด (รีเซ็ตตัวนับ "แห้งต่อเนื่อง" ของ auto-restart)
+            if is_raining:
+                self._rain_last_wet_ts = time.monotonic()
 
-                    # บันทึกเวลาเห็นฝนล่าสุด (รีเซ็ตตัวนับ "แห้งต่อเนื่อง" ของ auto-restart)
-                    if is_raining:
-                        self._rain_last_wet_ts = time.monotonic()
+            self._rain_is_raining = is_raining
+            self._rain_online     = online
+            self._rain_intensity  = intensity
+            self._rain_total      = total
+            self._rain_last_ts    = ts
+            self._rain_last_ok_ts = time.monotonic()
+            self._rain_fail_count = 0
 
-                    # บันทึก cache
-                    self._rain_is_raining = is_raining
-                    self._rain_online     = online
-                    self._rain_intensity  = intensity
-                    self._rain_total      = total
-                    self._rain_last_ts    = ts
-                    self._rain_last_ok_ts = time.monotonic()
-                    self._rain_fail_count = 0
+            self.after(0, lambda r=is_raining, i=intensity, t=total, s=ts, o=online:
+                       self._update_rain_ui(r, i, t, s, stale=False, online=o))
 
-                    self.after(0, lambda r=is_raining, i=intensity, t=total, s=ts, o=online:
-                               self._update_rain_ui(r, i, t, s, stale=False, online=o))
-
-                    if is_raining and not prev_raining:
-                        self.after(0, self._on_rain_started)
-
-                else:
-                    # API ล้มเหลว: อย่าลบค่าล่าสุดทันที
-                    self._rain_fail_count = getattr(self, "_rain_fail_count", 0) + 1
-                    last_ok = getattr(self, "_rain_last_ok_ts", None)
-                    age = (time.monotonic() - last_ok) if last_ok is not None else float("inf")
-
-                    if last_ok is None or age > RAIN_STALE_SEC:
-                        self.after(0, self._show_rain_na)
-                    else:
-                        # grace period: แสดงค่าล่าสุด + ↻ บอกว่ากำลัง retry
-                        r = getattr(self, "_rain_is_raining", False)
-                        i = getattr(self, "_rain_intensity",  0.0)
-                        t = getattr(self, "_rain_total",       0.0)
-                        s = getattr(self, "_rain_last_ts",    "-")
-                        o = getattr(self, "_rain_online",     False)
-                        self.after(0, lambda r=r, i=i, t=t, s=s, o=o:
-                                   self._update_rain_ui(r, i, t, s, stale=True, online=o))
-            except Exception:
-                pass
-            finally:
-                self._rain_poll_inflight = False
-
-        threading.Thread(target=worker, daemon=True, name="RainPollThread").start()
-        interval_ms = max(1, int(getattr(self, "rain_poll_interval", 1))) * 1000
-        self.after(interval_ms, self._poll_rain_sensor)
+            if is_raining and not prev_raining:
+                self._on_rain_started()
+        else:
+            self._rain_fail_count = getattr(self, "_rain_fail_count", 0) + 1
+            last_ok = getattr(self, "_rain_last_ok_ts", None)
+            age = (time.monotonic() - last_ok) if last_ok is not None else float("inf")
+            if last_ok is None or age > RAIN_STALE_SEC:
+                self.after(0, self._show_rain_na)
+            else:
+                r = getattr(self, "_rain_is_raining", False)
+                i = getattr(self, "_rain_intensity",  0.0)
+                t = getattr(self, "_rain_total",       0.0)
+                s_ = getattr(self, "_rain_last_ts",    "-")
+                o = getattr(self, "_rain_online",     False)
+                self.after(0, lambda r=r, i=i, t=t, s=s_, o=o:
+                           self._update_rain_ui(r, i, t, s, stale=True, online=o))
 
     def _show_rain_na(self):
         """แสดง N/A เมื่อข้อมูลขาดหายเกิน grace period"""
@@ -7068,22 +7394,23 @@ class App(tk.Tk):
         # 1. STOP ทุกโปรแกรมที่กำลังรัน
         # ใช้ _batch_stopping เพื่อไม่ให้ stop_program แต่ละตัวสั่งปิดหลังคาซ้ำ (ปิดเองด้านล่าง)
         stopped_now = []
-        self._batch_stopping = True
-        try:
-            for idx, v in enumerate(self.programs):
-                if v.get("runner") and v["runner"].is_alive():
-                    self._sched_log(idx, "⛔ Stopped by Rain Sensor")
-                    stopped_now.append(idx)
-                    try:
-                        self.stop_program(idx)
-                    except Exception as e:
-                        self._sched_log(idx, f"rain stop error: {e}")
-                    try:
-                        self.after(0, lambda i=idx: self._ui_update_prog(i, 0, 0, "⛔ Stopped (Rain)"))
-                    except Exception:
-                        pass
-        finally:
-            self._batch_stopping = False
+        with self._ctl_lock():
+            self._batch_stopping = True
+            try:
+                for idx, v in list(enumerate(self.programs)):
+                    if v.get("runner") and v["runner"].is_alive():
+                        self._sched_log(idx, "⛔ Stopped by Rain Sensor")
+                        stopped_now.append(idx)
+                        try:
+                            self.stop_program(idx)
+                        except Exception as e:
+                            self._sched_log(idx, f"rain stop error: {e}")
+                        try:
+                            self.after(0, lambda i=idx: self._ui_update_prog(i, 0, 0, "⛔ Stopped (Rain)"))
+                        except Exception:
+                            pass
+            finally:
+                self._batch_stopping = False
 
         # จำโปรแกรมที่ถูกหยุดเพราะฝน (union กับที่ค้างอยู่) ไว้ให้ auto-restart
         if stopped_now:
@@ -7392,36 +7719,33 @@ class App(tk.Tk):
             self.roof_status_lbl.configure(foreground="gray")
 
     def _poll_roof_status(self):
-        if getattr(self, "_roof_poll_stop", False):
-            return
+        """เริ่ม RoofStatusPoller thread (ถ้ายังไม่รัน) — ไม่ผูกกับ UI thread"""
+        self._ensure_safety_thread("RoofStatusPoller", self._roof_status_loop)
 
-        # กัน request ซ้อน
-        if getattr(self, "_limit_poll_inflight", False):
-            self.after(2000, self._poll_roof_status)
-            return
-
-        self._limit_poll_inflight = True  # ต้อง set ก่อน start thread (กัน race)
-        fail_count = getattr(self, "_limit_fail_count", 0)
-
-        def on_result(state: str):
+    def _roof_status_loop(self):
+        """RoofStatusPoller thread: อ่าน limit/status วนไป
+        (2 วินาที; fail ซ้ำ backoff 4 → 8 → สูงสุด 20 วินาที)"""
+        stop = self._safety_stop
+        while not stop.is_set():
+            if getattr(self, "_roof_poll_stop", False):
+                stop.wait(1.0)
+                continue
             try:
-                self._roof_state_cached = state
-                self._roof_state_ts = time.monotonic()
-                self.after(0, lambda s=state: self._apply_roof_status(s))
-                # reset fail count เมื่อสำเร็จ
-                if state != "N/A":
-                    self._limit_fail_count = 0
-                else:
-                    self._limit_fail_count = getattr(self, "_limit_fail_count", 0) + 1
-            finally:
-                self._limit_poll_inflight = False
+                state = self.limit_client.fetch_state(timeout=3.0)
+            except Exception:
+                state = "N/A"
+            self._on_roof_state(state)
+            fail = int(getattr(self, "_limit_fail_count", 0))
+            stop.wait(min(2.0 * (2 ** fail), 20.0))
 
-        # async fetch — ไม่บล็อก thread, timeout 3s (server ช้าแต่ตอบ)
-        self.limit_client.fetch_state_async(on_result=on_result, timeout=3.0)
-
-        # backoff: 2s → 4s → 8s → max 20s เมื่อ fail ซ้ำ
-        delay = min(2000 * (2 ** fail_count), 20000)
-        self.after(delay, self._poll_roof_status)
+    def _on_roof_state(self, state: str):
+        self._roof_state_cached = state
+        self._roof_state_ts = time.monotonic()
+        self.after(0, lambda s=state: self._apply_roof_status(s))
+        if state != "N/A":
+            self._limit_fail_count = 0
+        else:
+            self._limit_fail_count = min(int(getattr(self, "_limit_fail_count", 0)) + 1, 10)
 
     def _check_roof_status_now(self):
         # state = self._fetch_limit_state()
@@ -7432,14 +7756,15 @@ class App(tk.Tk):
             self.log(f"SlidingRoof Status = {state}")
 
     def _is_safety_fire_enabled(self) -> bool:
-        """แหล่งเดียวของสถานะ Safety Fire (checkbox เป็นตัวจริง)"""
-        try:
-            if hasattr(self, "safety_fire_enabled_var"):
-                return bool(self.safety_fire_enabled_var.get())
-        except Exception:
-            pass
-        return bool(getattr(self, "safety_fire_enabled", True))
-   
+        """แหล่งเดียวของสถานะ Safety Fire (checkbox เป็นตัวจริง) — อ่านได้ทุก thread"""
+        v = self._cv("safety_fire_enabled", "safety_fire_enabled_var", None)
+        if v is not None:
+            try:
+                return bool(v)
+            except Exception:
+                pass
+        return bool(self.__dict__.get("safety_fire_enabled", True))
+
     def _guard_fire_by_roof(self, timeout=1.5) -> bool:
         """คืน True ถ้ายิงได้ (Roof = ON), คืน False ถ้ายิงไม่ได้ (เตือนผ่าน main thread)"""
         if not self._is_safety_fire_enabled():
@@ -7483,16 +7808,7 @@ class App(tk.Tk):
             self._send("$FIRE")  # ← ตรงนี้คือคำสั่งยิงเลเซอร์เดิมของคุณ
             return True
         except Exception as e:
-            try:
-                self.after(
-                    0,
-                    lambda err=str(e): messagebox.showerror(
-                        "Fire Error",
-                        f"Fire command failed:\n{err}"
-                    )
-                )
-            except Exception:
-                pass
+            self._notify("Fire Error", f"Fire command failed:\n{e}")
             return False
 
     def _wait_roof_on(self, timeout: float = 12.0, interval: float = 0.5) -> bool:
@@ -7510,15 +7826,12 @@ class App(tk.Tk):
         return False
 
     def _monitor_roof_during_fire(self):
+        """ตรวจหนึ่งรอบ — เรียกทุก 1 วินาทีจาก SafetyMonitor thread (ไม่ผูกกับ UI thread)
+        หลังคาปิด หรืออ่านสถานะไม่ได้นานเกิน grace ขณะยิง → STANDBY ทันที"""
         try:
-            # ถ้าไม่ได้กำลังยิง ไม่ต้องตรวจ
             if not getattr(self, "is_firing", False):
-                self.after(1000, self._monitor_roof_during_fire)
                 return
-
-            # ปิด safety => ไม่ enforce ระหว่างยิง
             if not self._is_safety_fire_enabled():
-                self.after(1000, self._monitor_roof_during_fire)
                 return
 
             # อ่านจาก cache เท่านั้น (ห้ามยิง API ตรง)
@@ -7539,7 +7852,6 @@ class App(tk.Tk):
                 self._roof_na_since = None
 
             if state == "OFF":
-                # หยุดเลเซอร์ทันที
                 try:
                     self.tele_pause_until = time.monotonic() + 1.5
                     with self.manual_lock:
@@ -7559,12 +7871,8 @@ class App(tk.Tk):
                     )
                 except Exception as e:
                     self.log(f"Error while stopping laser: {e}")
-
         except Exception as e:
             self.log(f"Roof monitor error: {e}")
-
-        # ตรวจซ้ำทุก 1 วินาที (loop เดียว)
-        self.after(1000, self._monitor_roof_during_fire)
 
     def _get_roof_status_cached(self) -> str:
         """คืนสถานะจาก cache; ถ้า cache เก่าเกินไปให้คืน N/A"""
