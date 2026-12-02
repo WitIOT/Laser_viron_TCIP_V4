@@ -1715,3 +1715,231 @@ class TestDatalogWriterThread:
         app._datalog_flash = lambda t, fn: None
         app._datalog_write_row_io(["a", 1, 2])
         assert buf.getvalue().strip() == "a,1,2"
+
+
+# --------------------------------------------------------------------- #
+#  Automation must not depend on the Tk main thread (2026-12-02 freeze)
+# --------------------------------------------------------------------- #
+def _real_tk_with_app_after():
+    import tkinter as tk
+
+    class T(tk.Tk):
+        after = L.App.after
+        after_cancel = L.App.after_cancel
+        _drain_ui_q = L.App._drain_ui_q
+    try:
+        t = T()
+    except tk.TclError:
+        pytest.skip("no display")
+    t.withdraw()
+    t._ui_q = queue.Queue()
+    t.after(30, t._drain_ui_q)
+    return t
+
+
+class TestWorkerAfterNonBlocking:
+    def test_worker_after_returns_while_ui_blocked_and_runs_later(self):
+        t = _real_tk_with_app_after()
+        ran = []
+        took = []
+
+        def worker():
+            t0 = time.monotonic()
+            t.after(0, lambda: ran.append(1))     # the UI thread is blocked right now
+            took.append(time.monotonic() - t0)
+        th = threading.Thread(target=worker)
+        th.start()
+        time.sleep(0.5)                          # main (UI) thread "frozen": not pumping events
+        th.join(timeout=2.0)
+        assert not th.is_alive(), "worker must not wait for the frozen UI thread"
+        assert took and took[0] < 0.1
+        assert ran == []                         # not run yet: UI still blocked
+        for _ in range(30):                      # UI resumes
+            t.update()
+            time.sleep(0.01)
+        assert ran == [1]
+        t.destroy()
+
+    def test_worker_after_cancel_prevents_run(self):
+        t = _real_tk_with_app_after()
+        ran = []
+        hs = []
+        th = threading.Thread(target=lambda: hs.append(t.after(50, lambda: ran.append(1))))
+        th.start()
+        th.join()
+        th2 = threading.Thread(target=lambda: t.after_cancel(hs[0]))
+        th2.start()
+        th2.join()
+        for _ in range(20):
+            t.update()
+            time.sleep(0.01)
+        assert ran == []
+        t.destroy()
+
+    def test_main_thread_after_is_plain_tk(self):
+        t = _real_tk_with_app_after()
+        ran = []
+        aid = t.after(0, lambda: ran.append(1))
+        assert isinstance(aid, str)              # normal Tk after-id
+        for _ in range(10):
+            t.update()
+            time.sleep(0.01)
+        assert ran == [1]
+        t.destroy()
+
+
+class _MainOnlyVar:
+    """Tk-var stand-in that fails if read off the main thread"""
+    def __init__(self, v):
+        self.v = v
+
+    def get(self):
+        assert threading.current_thread() is threading.main_thread(), "Tk var read off main thread"
+        return self.v
+
+
+class TestVarCache:
+    def test_worker_reads_cache_not_tk(self):
+        app = make_app()
+        app.safety_fire_enabled_var = _MainOnlyVar(True)
+        app._var_cache = {"safety_fire_enabled": False}
+        out = []
+        th = threading.Thread(target=lambda: out.append(app._is_safety_fire_enabled()))
+        th.start()
+        th.join()
+        assert out == [False]                    # cached value; the var was never touched
+
+    def test_main_thread_reads_var(self):
+        app = make_app()
+        app.safety_fire_enabled_var = _MainOnlyVar(True)
+        app._var_cache = {"safety_fire_enabled": False}
+        assert app._is_safety_fire_enabled() is True
+
+    def test_setup_var_cache_tracks_writes(self):
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            pytest.skip("no display")
+        root.withdraw()
+        app = make_app()
+        app.roof_auto_sched_var = tk.BooleanVar(master=root, value=False)
+        app._var_cache = {}
+        app._setup_var_cache()
+        assert app._var_cache["roof_auto_sched"] is False
+        app.roof_auto_sched_var.set(True)        # user ticks the box
+        out = []
+        th = threading.Thread(target=lambda: out.append(app._roof_auto_on()))
+        th.start()
+        th.join()
+        assert out == [True]
+        root.destroy()
+
+
+class TestRunnerSnapshot:
+    def test_snapshot_matches_live_program(self):
+        from datetime import datetime
+        app = make_app()
+        prog = {"mode": FakeVar("everyday"), "start": FakeVar("00:25"),
+                "end": FakeVar("23:35"), "once_date": FakeVar(""), "sel_dates": set()}
+        app.programs = [prog]
+        snap = app._program_snapshot(prog)
+        now = datetime(2026, 12, 2, 12, 43, tzinfo=L.TZ)
+        assert app._next_occurrence_for(snap, now) == app.compute_next_occurrence(0, now)
+
+    def test_snapshot_is_frozen(self):
+        prog = {"mode": FakeVar("everyday"), "start": FakeVar("00:25"),
+                "end": FakeVar("23:35"), "once_date": FakeVar(""), "sel_dates": {1}}
+        snap = L.App._program_snapshot(prog)
+        prog["mode"].set("once")
+        prog["sel_dates"].add(2)
+        assert snap["mode"].get() == "everyday"
+        assert snap["sel_dates"] == {1}
+
+
+class TestSafetyOffMainThread:
+    def test_rain_edge_triggers_stop_on_poller_thread(self):
+        app = make_app()
+        app.rain_stale_sec = 10.0
+        app.rain_api_timeout = 1.0
+        app.rain_decision_mode = "api"
+        app.rain_intensity_threshold = 0.2
+        app._rain_is_raining = False
+        app._fetch_rain_data = lambda timeout=2.5: {
+            "ok": True, "is_raining": True, "online": True,
+            "intensity": {"value": 5.0}, "accumulation": {"total": {"value": 1.0}},
+            "timestamp": ""}
+        app.after = lambda *a, **k: None          # UI updates queued, never run here
+        called = []
+        app._on_rain_started = lambda: called.append(threading.current_thread().name)
+        th = threading.Thread(target=app._rain_poll_once, name="RainPoller")
+        th.start()
+        th.join()
+        assert called == ["RainPoller"]           # safety action ran on the poller itself
+
+    def test_safety_monitor_loop_runs_both_checks(self):
+        app = make_app()
+        app._safety_stop = threading.Event()
+        hits = {"roof": 0, "temp": 0}
+        app._monitor_roof_during_fire = lambda: hits.__setitem__("roof", hits["roof"] + 1)
+        app._temp_monitor_tick = lambda: hits.__setitem__("temp", hits["temp"] + 1)
+        th = threading.Thread(target=app._safety_monitor_loop)
+        th.start()
+        time.sleep(2.3)
+        app._safety_stop.set()
+        th.join(timeout=2)
+        assert hits["roof"] >= 2 and hits["temp"] >= 2
+
+    def test_delayed_roof_close_uses_thread_timer(self):
+        app = make_app()
+        app._is_roof_auto_close_enabled = lambda: True
+        app._get_roof_status_cached = lambda: "ON"
+        app._schedule_roof_close_if_open("test", 0)
+        h = app._delayed_close_after_ids[0]
+        assert isinstance(h, threading.Timer)
+        app._cancel_delayed_roof_close(0)
+        assert app._delayed_close_after_ids == {}
+        h.join(timeout=1)
+        assert not h.is_alive()
+
+
+class TestNonBlockingAutoPopups:
+    def test_auto_restart_uses_notice(self, monkeypatch):
+        app = make_app()
+        app._in_auto_restart = True
+        boxes, notes = [], []
+        monkeypatch.setattr(L.messagebox, "showwarning", lambda *a, **k: boxes.append(a))
+        app._notify = lambda t, m: notes.append(t)
+        app._alert("Rain Detected", "x")
+        assert boxes == [] and notes == ["Rain Detected"]
+
+    def test_worker_thread_uses_notice(self, monkeypatch):
+        app = make_app()
+        app._in_auto_restart = False
+        boxes, notes = [], []
+        monkeypatch.setattr(L.messagebox, "showwarning", lambda *a, **k: boxes.append(a))
+        app._notify = lambda t, m: notes.append(t)
+        th = threading.Thread(target=lambda: app._alert("Telemetry", "x"))
+        th.start()
+        th.join()
+        assert boxes == [] and notes == ["Telemetry"]
+
+    def test_user_action_keeps_message_box(self, monkeypatch):
+        app = make_app()
+        app._in_auto_restart = False
+        boxes, notes = [], []
+        monkeypatch.setattr(L.messagebox, "showwarning", lambda *a, **k: boxes.append(a))
+        app._notify = lambda t, m: notes.append(t)
+        app._alert("Laser Not Connected", "x")
+        assert len(boxes) == 1 and notes == []
+
+    def test_on_ui_from_worker_is_queued(self):
+        app = make_app()
+        posted, direct = [], []
+        app.after = lambda ms, fn=None, *a: posted.append(fn)
+        th = threading.Thread(target=lambda: app._on_ui(direct.append, 1))
+        th.start()
+        th.join()
+        assert direct == [] and len(posted) == 1
+        posted[0]()
+        assert direct == [1]
