@@ -1593,3 +1593,99 @@ class TestLaserStatusInJson:
         c.sock = _FakeSock(replies=["ERROR: PLEASE LOGIN", "LOGIN OK", "OK"])
         assert c.send_cmd("$FIRE") == "OK"
         assert len(events) == 1 and "re-login" in events[0]
+
+
+# --------------------------------------------------------------------- #
+#  Weather Station: frozen data must show Stale, not Online
+# --------------------------------------------------------------------- #
+class TestWeatherStale:
+    def _app(self, stale_sec=180.0):
+        app = make_app()
+        app.weather_stale_sec = stale_sec
+        app._wx_last_recnbr = None
+        app._wx_recnbr_since = None
+        app._weather_stale = False
+        app._WX_FIELDS = L.WEATHER_FIELDS
+        app._wx_vars = {k: FakeVar("-") for k in L.WEATHER_FIELDS}
+        app._wx_status_var = FakeVar("Offline")
+        app._wx_ts_var = FakeVar("-")
+        app._wx_status_lbl = types.SimpleNamespace(config=lambda **k: None)
+        app._WX_API_ALIAS = {"RecNbr": "RecNum"}
+        return app
+
+    def _rec(self, recnbr, when):
+        return {"RecNbr": recnbr, "time_local": when.strftime("%Y-%m-%d %H:%M:%S"),
+                "fields": {"AirT_C": 28.1, "BattV": 13.3}}
+
+    def test_fresh_record_is_online(self):
+        from datetime import datetime
+        app = self._app()
+        now = datetime(2026, 12, 2, 13, 34, tzinfo=L.TZ)
+        stale, _ = app._weather_check_stale(self._rec(500, now), "live", now, 1000.0)
+        assert stale is False
+
+    def test_two_day_old_record_is_stale_immediately(self):
+        # exactly the field case: /live still returns rec 164499 from 2026-11-30 15:11:36
+        from datetime import datetime
+        app = self._app()
+        now = datetime(2026, 12, 2, 13, 34, tzinfo=L.TZ)
+        rec = {"RecNbr": 164499, "time_local": "2026-11-30 15:11:36", "fields": {}}
+        stale, reason = app._weather_check_stale(rec, "live", now, 1000.0)
+        assert stale is True and "days old" in reason
+
+    def test_recnbr_frozen_detected_even_with_clock_skew(self):
+        from datetime import datetime, timedelta
+        app = self._app(stale_sec=180)
+        now = datetime(2026, 12, 2, 13, 0, tzinfo=L.TZ)
+        rec = self._rec(700, now)
+        assert app._weather_check_stale(rec, "live", now, 1000.0)[0] is False
+        # same record keeps coming back; its timestamp looks fresh (clock ahead)
+        later = now + timedelta(seconds=200)
+        rec2 = self._rec(700, later)
+        stale, reason = app._weather_check_stale(rec2, "live", later, 1200.0)
+        assert stale is True and "unchanged" in reason
+
+    def test_new_recnbr_resets(self):
+        from datetime import datetime, timedelta
+        app = self._app(stale_sec=180)
+        now = datetime(2026, 12, 2, 13, 0, tzinfo=L.TZ)
+        app._weather_check_stale(self._rec(700, now), "live", now, 1000.0)
+        t2 = now + timedelta(seconds=170)
+        assert app._weather_check_stale(self._rec(701, t2), "live", t2, 1170.0)[0] is False
+        t3 = now + timedelta(seconds=300)
+        assert app._weather_check_stale(self._rec(702, t3), "live", t3, 1300.0)[0] is False
+
+    def test_averaged_stream_hourly_not_stale(self):
+        from datetime import datetime, timedelta
+        app = self._app(stale_sec=180)
+        now = datetime(2026, 12, 2, 13, 50, tzinfo=L.TZ)
+        rec = self._rec(465, now - timedelta(minutes=50))   # last hourly record
+        assert app._weather_check_stale(rec, "averaged", now, 1000.0)[0] is False
+
+    def test_ui_clears_values_and_shows_stale(self):
+        app = self._app()
+        logs = []
+        app.log = logs.append
+        rec = {"RecNbr": 164499, "time_local": "2026-11-30 15:11:36",
+               "fields": {"AirT_C": 28.1}}
+        app._update_weather_ui(rec, "2026-12-02 13:31:49", "live")
+        assert app._wx_status_var.get().startswith("Stale")
+        assert app._wx_vars["AirT_C"].get() == "-"            # frozen value NOT shown
+        assert app._wx_ts_var.get().startswith("2026-11-30 15:11:36")
+        assert len(logs) == 1 and "STALE" in logs[0]
+        app._update_weather_ui(rec, "2026-12-02 13:32:19", "live")
+        assert len(logs) == 1                                  # logged once per transition
+
+    def test_ui_fresh_shows_data_time_and_recovers(self):
+        from datetime import datetime
+        app = self._app()
+        logs = []
+        app.log = logs.append
+        app._weather_stale = True
+        now = datetime.now(L.TZ)
+        rec = self._rec(900, now)
+        app._update_weather_ui(rec, "fetch-time", "live")
+        assert app._wx_status_var.get() == "Online (live)"
+        assert app._wx_vars["AirT_C"].get() == "28.1"
+        assert app._wx_ts_var.get() == now.strftime("%Y-%m-%d %H:%M:%S")
+        assert any("updating again" in m for m in logs)

@@ -748,6 +748,11 @@ class App(tk.Tk):
         self._weather_poll_stop     = False
         self._weather_poll_inflight = False
         self._weather_last_ok_ts: float | None = None
+        # data-freshness tracking: the API can keep answering with the SAME frozen
+        # record (e.g. CR300 stopped logging) — that must show as Stale, not Online
+        self._wx_last_recnbr = None
+        self._wx_recnbr_since: float | None = None
+        self._weather_stale = False
         # map ชื่อ field จาก API → ชื่อใน WEATHER_FIELDS (เฉพาะที่ชื่อไม่ตรงกัน)
         self._WX_API_ALIAS = {
             "RecNbr": "RecNum",
@@ -1881,7 +1886,7 @@ class App(tk.Tk):
 
         ttk.Label(wx_timing, text="Stale threshold (s):").grid(row=2, column=0, sticky="w", padx=6, pady=4)
         ttk.Entry(wx_timing, textvariable=self.weather_stale_var, width=8).grid(row=2, column=1, sticky="w", padx=4, pady=4)
-        ttk.Label(wx_timing, text="How long before showing Offline when no new data (recommended 180–600)",
+        ttk.Label(wx_timing, text="No new record for this long → Stale; values cleared (live 180–600; averaged min 2 h)",
                   foreground="gray").grid(row=2, column=2, sticky="w", padx=6)
 
         btns = ttk.Frame(parent)
@@ -6927,16 +6932,84 @@ class App(tk.Tk):
                 self._wx_vars[key].set(self._wx_fmt(val)); n += 1
         return n
 
-    def _update_weather_ui(self, rec: dict, ts: str, stream: str = "live"):
-        """อัปเดตการ์ด Weather Station (main thread เท่านั้น)"""
+    @staticmethod
+    def _parse_wx_time(s):
+        """'2026-11-30 15:11:36' (Asia/Bangkok) -> aware datetime, or None"""
         try:
-            self._apply_weather_record(rec)
-            self._wx_status_var.set(f"Online ({stream})")
-            try:
-                self._wx_status_lbl.config(foreground="#1a7f37")   # เขียว
-            except Exception:
-                pass
-            self._wx_ts_var.set(ts)
+            txt = str(s or "").strip().replace(" ", "T")
+            if not txt:
+                return None
+            dt = datetime.fromisoformat(txt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=TZ)
+            return dt
+        except Exception:
+            return None
+
+    def _weather_stale_threshold(self, stream: str) -> float:
+        thr = max(30.0, float(getattr(self, "weather_stale_sec", 180.0)))
+        if stream == "averaged":
+            thr = max(thr, 7200.0)      # averaged stream is hourly
+        return thr
+
+    def _weather_check_stale(self, rec: dict, stream: str, now_dt, now_mono: float):
+        """คืน (stale, reason) — ดูจากตัวข้อมูล ไม่ใช่แค่ว่า API ตอบได้
+          1) RecNbr ไม่เปลี่ยนนานเกิน threshold  (ไม่ขึ้นกับนาฬิกา CR300)
+          2) time_local ของ record เก่ากว่า max(threshold, 10 นาที)  (กันนาฬิกาคลาดเล็กน้อย)
+        """
+        thr = self._weather_stale_threshold(stream)
+        recnbr = rec.get("RecNbr", rec.get("RecNum"))
+        if recnbr != self._wx_last_recnbr or self._wx_recnbr_since is None:
+            self._wx_last_recnbr = recnbr
+            self._wx_recnbr_since = now_mono
+        unchanged = now_mono - self._wx_recnbr_since
+        if recnbr is not None and unchanged > thr:
+            return True, f"record #{recnbr} unchanged for {int(unchanged // 60)} min"
+        t = self._parse_wx_time(rec.get("time_local") or rec.get("TimeStamp"))
+        if t is not None:
+            age = (now_dt - t).total_seconds()
+            if age > max(thr, 600.0):
+                if age >= 86400:
+                    age_txt = f"{age / 86400:.1f} days"
+                elif age >= 3600:
+                    age_txt = f"{age / 3600:.1f} h"
+                else:
+                    age_txt = f"{int(age // 60)} min"
+                return True, f"latest record is {age_txt} old"
+        return False, ""
+
+    def _update_weather_ui(self, rec: dict, ts: str, stream: str = "live"):
+        """อัปเดตการ์ด Weather Station (main thread เท่านั้น)
+        API ตอบได้แต่ข้อมูลไม่อัปเดต → 'Stale' + ล้างค่า (ไม่ให้ค่าค้างดูเหมือนข้อมูลสด
+        และไม่ให้ Data Logger บันทึกค่าค้างลงคอลัมน์ WX_)"""
+        try:
+            stale, reason = self._weather_check_stale(
+                rec, stream, datetime.now(TZ), time.monotonic())
+            data_time = str(rec.get("time_local") or rec.get("TimeStamp") or "").strip()
+            if stale:
+                for k in self._WX_FIELDS:
+                    self._wx_vars[k].set("-")
+                self._wx_status_var.set("Stale (no new data)")
+                try:
+                    self._wx_status_lbl.config(foreground="#c26100")   # ส้ม
+                except Exception:
+                    pass
+                self._wx_ts_var.set(f"{data_time or '-'}  —  {reason}")
+                if not self._weather_stale:
+                    self.log(f"Weather Station: data STALE — {reason} "
+                             f"(last record {data_time or '-'}); values cleared")
+            else:
+                self._apply_weather_record(rec)
+                self._wx_status_var.set(f"Online ({stream})")
+                try:
+                    self._wx_status_lbl.config(foreground="#1a7f37")   # เขียว
+                except Exception:
+                    pass
+                # แสดงเวลาของ "ข้อมูล" (ไม่ใช่เวลาที่แอปไปดึง)
+                self._wx_ts_var.set(data_time or ts)
+                if self._weather_stale:
+                    self.log(f"Weather Station: data updating again (record {data_time})")
+            self._weather_stale = stale
         except Exception:
             pass
 
