@@ -767,7 +767,7 @@ class TestPrefireOpenRetry:
     def _run(self, app):
         from datetime import timedelta
         import Laser_Rev13 as _L
-        app._schedule_prefire_api(0, _L.datetime.now(_L.TZ) + timedelta(seconds=0.1))
+        app._schedule_prefire_api(0, _L.datetime.now(_L.TZ) + timedelta(seconds=1.0))
         wait_for(lambda: not (app._prefire_timers.get(0) and
                               app._prefire_timers[0].is_alive()), timeout=2.0)
 
@@ -1343,3 +1343,216 @@ class TestRainDecisionMode:
         app = self._app("bogus", thr=0.2)
         assert app._decide_raining(True, 0.0) is True
         assert app._decide_raining(False, 9.0) is False
+
+
+# --------------------------------------------------------------------- #
+#  Sleep/wake resilience
+# --------------------------------------------------------------------- #
+class TestLateOnRestNextPrefire:
+    """on_rest called late (PC woke at 12:43 inside the 12:30-12:55 rest):
+    next fire must come from the schedule grid (12:55), not now+rest (13:08)."""
+    def test_grid_next_fire_after_late_rest(self):
+        from datetime import datetime
+        app = make_app()
+        s = datetime(2026, 12, 2, 0, 25, tzinfo=L.TZ)
+        e = datetime(2026, 12, 2, 23, 35, tzinfo=L.TZ)
+        nf = app._next_fire_time(datetime(2026, 12, 2, 12, 43, tzinfo=L.TZ), s, e,
+                                 5 * 60000, 25 * 60000)
+        assert nf == datetime(2026, 12, 2, 12, 55, tzinfo=L.TZ)
+
+    def test_grid_next_fire_on_time_rest(self):
+        from datetime import datetime
+        app = make_app()
+        s = datetime(2026, 12, 2, 0, 25, tzinfo=L.TZ)
+        e = datetime(2026, 12, 2, 23, 35, tzinfo=L.TZ)
+        # on_rest normally runs right at fire end (12:30:00.2)
+        nf = app._next_fire_time(datetime(2026, 12, 2, 12, 30, 0, 200000, tzinfo=L.TZ), s, e,
+                                 5 * 60000, 25 * 60000)
+        assert nf == datetime(2026, 12, 2, 12, 55, tzinfo=L.TZ)
+
+
+class TestStalePrefireSkipped(TestPrefireOpenRetry):
+    def test_late_timer_does_not_open_roof(self):
+        from datetime import timedelta
+        import Laser_Rev13 as _L
+        app = self._app([True])
+        # negative pre-open => timer fires AFTER the fire time (simulates a timer
+        # that was frozen by PC sleep and runs late on wake)
+        app.roof_preopen_sec = -0.3
+        logs = []
+        app._sched_log = lambda i, m: logs.append(m)
+        app._schedule_prefire_api(0, _L.datetime.now(_L.TZ) + timedelta(seconds=0.05))
+        wait_for(lambda: not (app._prefire_timers.get(0) and
+                              app._prefire_timers[0].is_alive()), timeout=2.0)
+        assert app.opens == []                      # roof NOT opened for a past fire
+        assert any("prefire skipped" in m for m in logs)
+
+
+class _FakeSock:
+    def __init__(self, replies=None, closed=False):
+        self.replies = list(replies or [])
+        self.closed = closed
+        self.sent = []
+        self._pending = b""
+    def sendall(self, b):
+        self.sent.append(b.decode().strip())
+        if self.replies:
+            self._pending = (self.replies.pop(0) + "\n").encode()
+    def settimeout(self, t): pass
+    def recv(self, n):
+        if self.closed:
+            return b""
+        if self._pending:
+            d, self._pending = self._pending, b""
+            return d
+        raise socket.timeout()
+    def close(self): pass
+
+
+import socket  # noqa: E402  (used by _FakeSock)
+
+
+class TestLaserSessionRecovery:
+    def _client(self):
+        return L.LaserClient("127.0.0.1", 23, login_user="VR70AB07")
+
+    def test_peer_closed_raises(self):
+        c = self._client()
+        c.sock = _FakeSock(closed=True)
+        with pytest.raises(ConnectionError):
+            c._send_and_read_one("$STATUS ?", 0.1)
+
+    def test_dead_connection_reconnects_and_relogins(self):
+        c = self._client()
+        c.sock = _FakeSock(closed=True)                 # connection died during sleep
+        fresh = _FakeSock(replies=["$LOGIN OK", "$STATUS 80"])
+        def fake_connect():
+            c.sock = fresh
+            c._login_locked()
+            c.reconnect_count += 1
+        c._reconnect_locked = fake_connect
+        resp = c.send_cmd("$STATUS ?")
+        assert resp == "$STATUS 80"
+        assert fresh.sent == ["$LOGIN VR70AB07", "$STATUS ?"]
+        assert c.reconnect_count == 1
+
+    def test_login_required_reply_triggers_relogin(self):
+        c = self._client()
+        c.sock = _FakeSock(replies=["ERROR: PLEASE LOGIN", "$LOGIN OK", "$DTEMF 27.05"])
+        resp = c.send_cmd("$DTEMF ?")
+        assert resp == "$DTEMF 27.05"
+        assert c.sock.sent == ["$DTEMF ?", "$LOGIN VR70AB07", "$DTEMF ?"]
+        assert c.relogin_count == 1
+
+    def test_login_command_itself_does_not_loop(self):
+        assert L.LaserClient._needs_login("$LOGIN VR70AB07", "$LOGIN OK") is False
+        assert L.LaserClient._needs_login("$STATUS ?", "$STATUS 80") is False
+        assert L.LaserClient._needs_login("$FIRE", "Please login first") is True
+
+    def test_explicit_disconnect_is_not_auto_reconnected(self):
+        c = self._client()
+        c.sock = None                                     # user pressed Disconnect
+        with pytest.raises(RuntimeError):
+            c.send_cmd("$STATUS ?")
+
+
+class TestKeepAwake:
+    def _app(self, alive):
+        app = make_app()
+        app.after = lambda *a, **k: None                  # don't recurse the tick
+        app._keep_awake_on = False
+        app._keep_awake_stop = False
+        runner = types.SimpleNamespace(is_alive=lambda: alive)
+        app.programs = [{"runner": runner}]
+        app.calls = []
+        app._set_keep_awake = lambda on: (app.calls.append(on),
+                                          setattr(app, "_keep_awake_on", on))
+        return app
+
+    def test_on_when_program_running(self):
+        app = self._app(alive=True)
+        app._keep_awake_tick()
+        assert app.calls == [True]
+
+    def test_off_when_nothing_running(self):
+        app = self._app(alive=False)
+        app._keep_awake_on = True
+        app._keep_awake_tick()
+        assert app.calls == [False]
+
+    def test_no_change_no_call(self):
+        app = self._app(alive=True)
+        app._keep_awake_on = True
+        app._keep_awake_tick()
+        assert app.calls == []
+
+
+class TestLaserStatusInJson:
+    def _app(self, tmpdir):
+        app = make_app()
+        app.schedlog_enabled = True
+        app._schedlog_lock = threading.Lock()
+        app._schedlog_q = queue.Queue()
+        app._datalog_dir = lambda: str(tmpdir)
+        return app
+
+    def _recs(self, app):
+        out = []
+        while not app._schedlog_q.empty():
+            r = app._schedlog_q.get_nowait()
+            if r is not None:
+                out.append(r)
+        return out
+
+    def test_every_record_has_laser_field(self, tmp_path):
+        app = self._app(tmp_path)
+        app._laser_state_cached = "STANDBY"
+        app._event_log_json("sched", "fire start", program=1)
+        r = self._recs(app)[0]
+        assert r["laser"] == "STANDBY"
+
+    def test_laser_field_default_when_unset(self, tmp_path):
+        app = self._app(tmp_path)                 # bare object, no cached state
+        app._event_log_json("app", "x")
+        assert self._recs(app)[0]["laser"] == "-"
+
+    def test_state_change_logged_once(self, tmp_path):
+        app = self._app(tmp_path)
+        app._laser_state_cached = "STANDBY"
+        app._set_laser_state("STANDBY")           # no change -> no record
+        assert self._recs(app) == []
+        app._set_laser_state("FIRE ")             # trailing space from get_status
+        recs = self._recs(app)
+        assert len(recs) == 1
+        assert recs[0]["src"] == "laser"
+        assert recs[0]["msg"] == "Laser state: STANDBY -> FIRE"
+        assert recs[0]["laser"] == "FIRE"
+        assert app._laser_state_cached == "FIRE"
+
+    def test_send_logs_control_command_not_query(self, tmp_path):
+        app = self._app(tmp_path)
+        app._laser_state_cached = "STANDBY"
+        app.laser = types.SimpleNamespace(send_cmd=lambda c: f"{c.strip()} OK")
+        app._send("$FIRE")
+        app._send("$DTEMF ?")
+        wait_for(lambda: app._schedlog_q.qsize() >= 1, timeout=2.0)
+        time.sleep(0.2)
+        msgs = [r["msg"] for r in self._recs(app) if r["src"] == "laser"]
+        assert msgs == ["$FIRE -> $FIRE OK"]
+
+    def test_send_error_is_logged(self, tmp_path):
+        app = self._app(tmp_path)
+        def boom(c): raise ConnectionError("laser closed the connection")
+        app.laser = types.SimpleNamespace(send_cmd=boom)
+        app._send("$STANDBY")
+        wait_for(lambda: app._schedlog_q.qsize() >= 1, timeout=2.0)
+        msgs = [r["msg"] for r in self._recs(app)]
+        assert any("$STANDBY -> ERROR: laser closed the connection" in m for m in msgs)
+
+    def test_client_relogin_event_reported(self):
+        c = L.LaserClient("127.0.0.1", 23, login_user="VR70AB07")
+        events = []
+        c.on_event = events.append
+        c.sock = _FakeSock(replies=["ERROR: PLEASE LOGIN", "LOGIN OK", "OK"])
+        assert c.send_cmd("$FIRE") == "OK"
+        assert len(events) == 1 and "re-login" in events[0]
