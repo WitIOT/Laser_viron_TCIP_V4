@@ -1511,8 +1511,10 @@ class App(tk.Tk):
                     self._term_print("resp", f"    {resp}")
                 else:
                     self._term_print("info", "    (no response)")
+                self._log_laser_io(cmd, resp=resp, panel=False, origin="terminal")
             except Exception as e:
                 self._term_print("err", f"    ERROR: {e}")
+                self._log_laser_io(cmd, err=e, panel=False, origin="terminal")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3872,20 +3874,14 @@ class App(tk.Tk):
         self._set_laser_state("Disconnected")
 
     def _send(self, cmd: str):
-        # บันทึกคำสั่งควบคุม (ไม่รวม query "?" ที่ถี่ทุกวินาที) + คำตอบ ลง JSONL (src="laser")
-        is_query = cmd.strip().endswith("?")
         def worker():
             try:
                 if not self.laser: raise RuntimeError("Not connected")
                 resp = self.laser.send_cmd(cmd)
-                self.msg_q.put(f">> {cmd}\n<< {resp}")
-                if not is_query:
-                    self._laser_log(f"{cmd.strip()} -> {resp if resp else '(no reply)'}",
-                                    panel=False)
+                self._log_laser_io(cmd, resp=resp)
                 return resp
             except Exception as e:
-                self.msg_q.put(f">> {cmd}\n!! {e}")
-                self._laser_log(f"{cmd.strip()} -> ERROR: {e}", panel=False)
+                self._log_laser_io(cmd, err=e)
                 return ""
         threading.Thread(target=worker, daemon=True).start()
 
@@ -4454,7 +4450,7 @@ class App(tk.Tk):
             resp = self.laser.try_send_cmd(cmd, call_timeout=0.6)
             if resp is None:
                 return None  # BUSY
-            self.msg_q.put(f">> {cmd}\n<< {resp}")
+            self._log_laser_io(cmd, resp=resp)
 
             # ✅ กันค่าหลุด: ต้องเป็นคำตอบของคำสั่งที่เราถามจริง
             if expect and (expect not in resp.upper()):
@@ -4617,6 +4613,36 @@ class App(tk.Tk):
                 self.msg_q.put(f"[{stamp}] LASER: {msg}")
             except Exception:
                 pass
+        self._event_log_json("laser", msg)
+
+    # query ที่ยิงถี่ทุกวินาที — แสดงใน Logs panel ตามเดิม แต่ไม่บันทึกลง JSONL
+    _LASER_JSON_SKIP = ("DTEMF", "LTEMF")
+
+    def _skip_laser_json(self, cmd: str) -> bool:
+        c = cmd.strip()
+        return c.endswith("?") and self._cmd_name_from(c) in self._LASER_JSON_SKIP
+
+    def _log_laser_io(self, cmd: str, resp=None, err=None, panel: bool = True,
+                      origin: str = ""):
+        """คำสั่ง/คำตอบเลเซอร์: แสดงเป็น >>/<< ใน Logs panel และบันทึกลง JSONL
+        (src="laser") ทุกคำสั่ง ยกเว้น query $DTEMF ? / $LTEMF ?"""
+        c = cmd.strip()
+        if panel:
+            try:
+                if err is not None:
+                    self.msg_q.put(f">> {c}\n!! {err}")
+                else:
+                    self.msg_q.put(f">> {c}\n<< {resp}")
+            except Exception:
+                pass
+        if self._skip_laser_json(c):
+            return
+        if err is not None:
+            msg = f">> {c} | !! {err}"
+        else:
+            msg = f">> {c} | << {resp if resp else '(no reply)'}"
+        if origin:
+            msg = f"[{origin}] {msg}"
         self._event_log_json("laser", msg)
 
     def _set_laser_state(self, state: str):
@@ -6004,10 +6030,10 @@ class App(tk.Tk):
             if not self.laser:
                 return False
             resp = self.laser.send_cmd("$STANDBY")
-            self.msg_q.put(f">> $STANDBY\n<< {resp}")
+            self._log_laser_io("$STANDBY", resp=resp)
             return True
         except Exception as e:
-            self.msg_q.put(f">> $STANDBY\n!! {e}")
+            self._log_laser_io("$STANDBY", err=e)
             return False
 
     def roof_close(self, reason: str = "manual/auto"):

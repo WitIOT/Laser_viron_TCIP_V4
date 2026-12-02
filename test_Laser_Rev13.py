@@ -1529,16 +1529,53 @@ class TestLaserStatusInJson:
         assert recs[0]["laser"] == "FIRE"
         assert app._laser_state_cached == "FIRE"
 
-    def test_send_logs_control_command_not_query(self, tmp_path):
+    def _send_all(self, app, cmds):
+        for c in cmds:
+            app._send(c)
+            time.sleep(0.05)
+        time.sleep(0.3)
+        return [r["msg"] for r in self._recs(app) if r["src"] == "laser"]
+
+    def test_send_logs_everything_except_dtemf_ltemf(self, tmp_path):
         app = self._app(tmp_path)
         app._laser_state_cached = "STANDBY"
-        app.laser = types.SimpleNamespace(send_cmd=lambda c: f"{c.strip()} OK")
-        app._send("$FIRE")
-        app._send("$DTEMF ?")
+        app.laser = types.SimpleNamespace(send_cmd=lambda c: f"R:{c.strip()}")
+        msgs = self._send_all(app, ["$FIRE", "$DTEMF ?", "$LTEMF ?", "$QSDELAY ?",
+                                    "$STANDBY"])
+        assert msgs == [">> $FIRE | << R:$FIRE",
+                        ">> $QSDELAY ? | << R:$QSDELAY ?",
+                        ">> $STANDBY | << R:$STANDBY"]
+
+    def test_dtemf_ltemf_still_shown_in_panel(self, tmp_path):
+        app = self._app(tmp_path)
+        app.msg_q = queue.Queue()
+        app._log_laser_io("$DTEMF ?", resp="$DTEMF 26.95")
+        assert app.msg_q.get_nowait() == ">> $DTEMF ?" + chr(10) + "<< $DTEMF 26.95"
+        assert self._recs(app) == []                  # not in JSONL
+
+    def test_query_float_path_logs_non_temp_queries(self, tmp_path):
+        app = self._app(tmp_path)
+        app.laser = types.SimpleNamespace(
+            try_send_cmd=lambda c, call_timeout=None: "$DTEMF 26.95")
+        app._query_float("$DTEMF ?")                  # telemetry poll -> skipped
+        assert self._recs(app) == []
+
+    def test_standby_sync_logged(self, tmp_path):
+        app = self._app(tmp_path)
+        app.laser = types.SimpleNamespace(send_cmd=lambda c: "OK")
+        assert app._send_standby_sync() is True
+        assert [r["msg"] for r in self._recs(app)] == [">> $STANDBY | << OK"]
+
+    def test_terminal_command_logged(self, tmp_path):
+        app = self._app(tmp_path)
+        app._term_print = lambda *a, **k: None
+        app._term_history = []
+        app._term_hist_idx = -1
+        app.laser = types.SimpleNamespace(send_cmd=lambda c: "$STATUS 40")
+        app._term_send("$STATUS ?")
         wait_for(lambda: app._schedlog_q.qsize() >= 1, timeout=2.0)
-        time.sleep(0.2)
-        msgs = [r["msg"] for r in self._recs(app) if r["src"] == "laser"]
-        assert msgs == ["$FIRE -> $FIRE OK"]
+        assert [r["msg"] for r in self._recs(app)] == [
+            "[terminal] >> $STATUS ? | << $STATUS 40"]
 
     def test_send_error_is_logged(self, tmp_path):
         app = self._app(tmp_path)
@@ -1547,7 +1584,7 @@ class TestLaserStatusInJson:
         app._send("$STANDBY")
         wait_for(lambda: app._schedlog_q.qsize() >= 1, timeout=2.0)
         msgs = [r["msg"] for r in self._recs(app)]
-        assert any("$STANDBY -> ERROR: laser closed the connection" in m for m in msgs)
+        assert ">> $STANDBY | !! laser closed the connection" in msgs
 
     def test_client_relogin_event_reported(self):
         c = L.LaserClient("127.0.0.1", 23, login_user="VR70AB07")
