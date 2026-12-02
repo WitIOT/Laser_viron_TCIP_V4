@@ -8,7 +8,7 @@
 
 #define MyAppName "Laser Control"
 #define MyAppExeName "LaserControl.exe"
-#define MyAppVersion "13.0.16"
+#define MyAppVersion "13.0.17"
 #define MyAppPublisher "NARIT"
 
 [Setup]
